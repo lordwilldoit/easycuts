@@ -2,7 +2,7 @@ name: Build IPA
 
 on:
   push:
-    branches: [main]
+    branches: [syncspeaker]
   workflow_dispatch:
 
 permissions:
@@ -50,6 +50,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${{ github.run_number }}" SyncSpeaker.ipa \
+          gh release create "syncspeaker-build-${{ github.run_number }}" SyncSpeaker.ipa \
             --title "SyncSpeaker build ${{ github.run_number }}" \
-            --notes "Unsigned IPA — sideload with your usual tool." --latest
+            --notes "Unsigned IPA — sideload with your usual tool." --latest=false --target syncspeaker

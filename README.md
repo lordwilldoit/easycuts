@@ -22,7 +22,7 @@ Keep the app open on screen during the party (it keeps the screen awake).
 
 ## Getting the IPA
 
-Every push to `main` runs **Actions → Build IPA** and publishes an unsigned `SyncSpeaker.ipa` under **Releases**. Sideload it with your usual tool.
+Every push to the `syncspeaker` branch runs **Actions → Build IPA** and publishes an unsigned `SyncSpeaker.ipa` under **Releases**. Sideload it with your usual tool.
 
 ## Building locally (Mac)
 
