@@ -1,0 +1,539 @@
+import Foundation
+import MultipeerConnectivity
+import UIKit
+
+enum Role { case none, host, guest }
+
+struct TrackInfo: Equatable {
+    let id: String
+    let name: String
+    let fileName: String
+}
+
+struct PeerRow: Identifiable {
+    let peer: MCPeerID
+    var id: MCPeerID { peer }
+    var name: String { peer.displayName }
+    var sendProgress: Progress?
+    var readyTrackID: String?
+    var rttMs: Int?
+}
+
+/// Runs a party: one host phone keeps the timeline, guests copy it.
+/// All play/pause commands carry a moment on the host's clock; each guest
+/// converts that to its own clock with an NTP-style offset estimate.
+final class PartySession: NSObject, ObservableObject {
+    static let serviceType = "syncspkr"
+    static let maxGuests = 7   // MCSession allows 8 phones including the host
+
+    @Published var displayName: String {
+        didSet { UserDefaults.standard.set(displayName, forKey: "name") }
+    }
+    @Published private(set) var role: Role = .none
+    @Published private(set) var peers: [PeerRow] = []
+    @Published private(set) var foundHosts: [MCPeerID] = []
+    @Published private(set) var connectedHost: MCPeerID?
+    @Published private(set) var connectingTo: MCPeerID?
+    @Published private(set) var track: TrackInfo?
+    @Published private(set) var trackReady = false
+    @Published private(set) var receiveProgress: Double?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var position: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var linkMs: Int?
+    @Published var volume: Double = 1 { didSet { audio.volume = Float(volume) } }
+    /// Positive = this phone plays a little earlier.
+    @Published var nudgeMs: Double = 0
+    @Published var errorMessage: String?
+
+    private var myPeer = MCPeerID(displayName: "iPhone")
+    private var session: MCSession?
+    private var advertiser: MCNearbyServiceAdvertiser?
+    private var browser: MCNearbyServiceBrowser?
+    private let audio = SyncPlayer()
+    private let clock = ClockEstimator()
+    private var pingTimer: Timer?
+    private var uiTimer: Timer?
+    private var receivingProgress: Progress?
+    private var pingTicks = 0
+
+    // The shared timeline, in host-clock seconds.
+    private var anchorHost: Double = 0
+    private var anchorPos: Double = 0
+    private var pausedPos: Double = 0
+    private var pendingPlay: (id: String, at: Double, position: Double)?
+
+    private var offset: Double { role == .host ? 0 : (clock.estimate?.offset ?? 0) }
+    private var hostNow: Double { clockNow() + offset }
+    private var hostLead: Double { peers.isEmpty ? 0.15 : 1.0 }
+
+    static var tracksDir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("tracks", isDirectory: true)
+    }
+
+    override init() {
+        displayName = UserDefaults.standard.string(forKey: "name") ?? "iPhone \(Int.random(in: 100...999))"
+        super.init()
+        audio.onFinish = { [weak self] in self?.trackEnded() }
+    }
+
+    // MARK: - Starting and leaving
+
+    private func makePeerID() -> MCPeerID {
+        var n = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.isEmpty { n = "iPhone" }
+        while n.utf8.count > 63 { n.removeLast() }
+        if myPeer.displayName != n { myPeer = MCPeerID(displayName: n) }
+        return myPeer
+    }
+
+    private func newSession() -> MCSession {
+        let s = MCSession(peer: makePeerID(), securityIdentity: nil, encryptionPreference: .none)
+        s.delegate = self
+        session = s
+        return s
+    }
+
+    func startHosting() {
+        leave()
+        SyncPlayer.configureSession()
+        _ = newSession()
+        let adv = MCNearbyServiceAdvertiser(peer: myPeer, discoveryInfo: nil, serviceType: Self.serviceType)
+        adv.delegate = self
+        adv.startAdvertisingPeer()
+        advertiser = adv
+        role = .host
+        startUITimer()
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func startJoining() {
+        leave()
+        SyncPlayer.configureSession()
+        _ = newSession()
+        let b = MCNearbyServiceBrowser(peer: myPeer, serviceType: Self.serviceType)
+        b.delegate = self
+        b.startBrowsingForPeers()
+        browser = b
+        role = .guest
+        startUITimer()
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    func join(_ host: MCPeerID) {
+        guard role == .guest, let s = session, let b = browser else { return }
+        connectingTo = host
+        b.invitePeer(host, to: s, withContext: nil, timeout: 20)
+    }
+
+    func leave() {
+        pingTimer?.invalidate(); pingTimer = nil
+        uiTimer?.invalidate(); uiTimer = nil
+        advertiser?.stopAdvertisingPeer(); advertiser = nil
+        browser?.stopBrowsingForPeers(); browser = nil
+        session?.delegate = nil
+        session?.disconnect()
+        session = nil
+        audio.unload()
+        clock.reset()
+        role = .none
+        peers = []; foundHosts = []
+        connectedHost = nil; connectingTo = nil
+        resetTrackState()
+        track = nil
+        linkMs = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    private func resetTrackState() {
+        trackReady = false
+        receiveProgress = nil; receivingProgress = nil
+        isPlaying = false
+        position = 0; duration = 0
+        anchorHost = 0; anchorPos = 0; pausedPos = 0
+        pendingPlay = nil
+    }
+
+    // MARK: - Host controls
+
+    func importSong(from url: URL) {
+        guard role == .host else { return }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let id = UUID().uuidString
+        let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
+        let file = "\(id).\(ext)"
+        let dir = Self.tracksDir
+        let dest = dir.appendingPathComponent(file)
+        audio.unload()
+        do {
+            try? FileManager.default.removeItem(at: dir)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: url, to: dest)
+            try audio.load(dest)
+        } catch {
+            errorMessage = "Couldn't open that song. Try an MP3, M4A or WAV file."
+            track = nil
+            resetTrackState()
+            broadcast(.stop)
+            return
+        }
+        resetTrackState()
+        track = TrackInfo(id: id, name: url.deletingPathExtension().lastPathComponent, fileName: file)
+        trackReady = true
+        duration = audio.duration
+        for i in peers.indices { peers[i].readyTrackID = nil }
+        for p in peers.map(\.peer) { sendTrack(to: p) }
+    }
+
+    private func sendTrack(to peer: MCPeerID) {
+        guard let s = session, let t = track else { return }
+        send(.track(id: t.id, name: t.name, file: t.fileName), to: [peer])
+        let url = Self.tracksDir.appendingPathComponent(t.fileName)
+        let prog = s.sendResource(at: url, withName: t.fileName, toPeer: peer) { [weak self] err in
+            guard let err else { return }
+            DispatchQueue.main.async {
+                self?.errorMessage = "Couldn't send the song to \(peer.displayName): \(err.localizedDescription)"
+            }
+        }
+        if let i = peers.firstIndex(where: { $0.peer == peer }) { peers[i].sendProgress = prog }
+    }
+
+    func togglePlay() { isPlaying ? pause() : play() }
+
+    func play() {
+        guard role == .host, let t = track else { return }
+        if pausedPos >= duration - 0.25 { pausedPos = 0 }
+        let at = clockNow() + hostLead
+        startTimeline(id: t.id, at: at, position: pausedPos)
+        broadcast(.play(id: t.id, at: at, position: pausedPos))
+    }
+
+    func pause() {
+        guard role == .host, let t = track else { return }
+        let pos = timelinePosition()
+        applyPause(pos)
+        broadcast(.pause(id: t.id, position: pos))
+    }
+
+    func seek(to pos: Double) {
+        guard role == .host, let t = track else { return }
+        let p = min(max(0, pos), max(0, duration - 0.25))
+        if isPlaying {
+            let at = clockNow() + hostLead
+            startTimeline(id: t.id, at: at, position: p)
+            broadcast(.play(id: t.id, at: at, position: p))
+        } else {
+            applyPause(p)
+            broadcast(.pause(id: t.id, position: p))
+        }
+    }
+
+    /// Host: make every phone re-lock to the timeline (short gap).
+    func resyncEveryone() {
+        guard role == .host, isPlaying, let t = track else { return }
+        let at = clockNow() + hostLead
+        let pos = anchorPos + (at - anchorHost)
+        startTimeline(id: t.id, at: at, position: pos)
+        broadcast(.play(id: t.id, at: at, position: pos))
+    }
+
+    // MARK: - Timeline (both roles)
+
+    private func startTimeline(id: String, at: Double, position: Double) {
+        anchorHost = at
+        anchorPos = position
+        isPlaying = true
+        guard trackReady, track?.id == id else {
+            pendingPlay = (id, at, position)
+            return
+        }
+        pendingPlay = nil
+        scheduleLocal()
+    }
+
+    /// (Re)start this phone's audio on the shared timeline with the latest clock estimate.
+    private func scheduleLocal() {
+        guard isPlaying, trackReady else { return }
+        audio.play(from: anchorPos + nudgeMs / 1000, atLocal: anchorHost - offset)
+    }
+
+    /// Re-lock just this phone (after changing the sync nudge, or if it sounds off).
+    func resyncThisPhone() { scheduleLocal() }
+
+    private func applyPause(_ pos: Double) {
+        isPlaying = false
+        pendingPlay = nil
+        pausedPos = pos
+        anchorPos = pos
+        position = pos
+        audio.pause(at: pos)
+    }
+
+    private func timelinePosition() -> Double {
+        guard isPlaying else { return pausedPos }
+        let now = hostNow
+        let pos = now < anchorHost ? anchorPos : anchorPos + (now - anchorHost)
+        return min(max(0, pos), duration)
+    }
+
+    private func trackEnded() {
+        isPlaying = false
+        pausedPos = 0
+        anchorPos = 0
+        position = 0
+    }
+
+    // MARK: - Timers
+
+    private func startUITimer() {
+        uiTimer?.invalidate()
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.uiTick() }
+        RunLoop.main.add(t, forMode: .common)
+        uiTimer = t
+    }
+
+    private func uiTick() {
+        if isPlaying { position = timelinePosition() }
+        if let p = receivingProgress { receiveProgress = p.fractionCompleted }
+        if role == .host, peers.contains(where: { $0.sendProgress != nil }) { objectWillChange.send() }
+    }
+
+    private func startPinging() {
+        pingTimer?.invalidate()
+        pingTicks = 0
+        clock.reset()
+        let t = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.pingTick() }
+        RunLoop.main.add(t, forMode: .common)
+        pingTimer = t
+    }
+
+    private func pingTick() {
+        guard let host = connectedHost else { return }
+        pingTicks += 1
+        // A fast burst of 40 pings to lock on, then one per second.
+        guard pingTicks <= 40 || pingTicks % 20 == 0 else { return }
+        send(.ping(t0: clockNow()), to: [host], reliable: false)
+        if pingTicks % 20 == 0, let est = clock.estimate {
+            let ms = Int((est.rtt * 1000).rounded())
+            linkMs = ms
+            send(.report(rttMs: ms), to: [host])
+        }
+    }
+
+    // MARK: - Sending
+
+    private func send(_ msg: Wire, to targets: [MCPeerID], reliable: Bool = true) {
+        guard let s = session, !targets.isEmpty, let d = msg.encoded() else { return }
+        try? s.send(d, toPeers: targets, with: reliable ? .reliable : .unreliable)
+    }
+
+    private func broadcast(_ msg: Wire) {
+        guard let s = session else { return }
+        send(msg, to: s.connectedPeers)
+    }
+
+    // MARK: - Handling messages (main thread)
+
+    private func handle(_ msg: Wire, from peer: MCPeerID) {
+        switch (role, msg) {
+        case (.host, .ready(let id)):
+            guard let i = peers.firstIndex(where: { $0.peer == peer }) else { return }
+            peers[i].readyTrackID = id
+            peers[i].sendProgress = nil
+            guard track?.id == id else { return }
+            // Late joiner: hand over the live timeline; it skips ahead to catch up.
+            if isPlaying {
+                send(.play(id: id, at: anchorHost, position: anchorPos), to: [peer])
+            } else {
+                send(.pause(id: id, position: pausedPos), to: [peer])
+            }
+
+        case (.host, .report(let ms)):
+            if let i = peers.firstIndex(where: { $0.peer == peer }) { peers[i].rttMs = ms }
+
+        case (.guest, .track(let id, let name, let file)):
+            audio.unload()
+            resetTrackState()
+            track = TrackInfo(id: id, name: name, fileName: file)
+
+        case (.guest, .play(let id, let at, let pos)):
+            startTimeline(id: id, at: at, position: pos)
+
+        case (.guest, .pause(_, let pos)):
+            applyPause(pos)
+
+        case (.guest, .stop):
+            audio.unload()
+            resetTrackState()
+            track = nil
+
+        default:
+            break
+        }
+    }
+
+    private func finishedReceiving(_ name: String, at url: URL?, error: Error?) {
+        receivingProgress = nil
+        receiveProgress = nil
+        guard role == .guest, let t = track, t.fileName == name else { return }
+        guard let url else {
+            errorMessage = "The song didn't come through. Ask the host to pick it again."
+            return
+        }
+        do {
+            try audio.load(url)
+        } catch {
+            errorMessage = "This phone couldn't play that song file."
+            return
+        }
+        trackReady = true
+        duration = audio.duration
+        if let host = connectedHost { send(.ready(id: t.id), to: [host]) }
+        if let p = pendingPlay, p.id == t.id {
+            startTimeline(id: p.id, at: p.at, position: p.position)
+        } else if !isPlaying {
+            audio.pause(at: pausedPos)
+        }
+    }
+
+    private func hostLost(wasConnected: Bool) {
+        pingTimer?.invalidate(); pingTimer = nil
+        audio.unload()
+        clock.reset()
+        resetTrackState()
+        track = nil
+        linkMs = nil
+        connectedHost = nil
+        connectingTo = nil
+        errorMessage = wasConnected ? "Lost the connection to the host." : "Couldn't connect to that phone. Try again."
+        // Fresh session and browse again.
+        session?.delegate = nil
+        session?.disconnect()
+        _ = newSession()
+        foundHosts = []
+        browser?.stopBrowsingForPeers()
+        browser?.startBrowsingForPeers()
+    }
+}
+
+// MARK: - MCSessionDelegate
+
+extension PartySession: MCSessionDelegate {
+    func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, session === self.session else { return }
+            switch state {
+            case .connected:
+                if self.role == .host {
+                    if !self.peers.contains(where: { $0.peer == peerID }) {
+                        self.peers.append(PeerRow(peer: peerID))
+                    }
+                    self.sendTrack(to: peerID)
+                } else if self.role == .guest {
+                    self.connectedHost = peerID
+                    self.connectingTo = nil
+                    self.browser?.stopBrowsingForPeers()
+                    self.startPinging()
+                }
+            case .notConnected:
+                if self.role == .host {
+                    self.peers.removeAll { $0.peer == peerID }
+                } else if self.role == .guest,
+                          peerID == self.connectedHost || peerID == self.connectingTo {
+                    self.hostLost(wasConnected: peerID == self.connectedHost)
+                }
+            case .connecting:
+                break
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        let t1 = clockNow()
+        guard let msg = Wire.decode(data) else { return }
+        switch msg {
+        case .ping(let t0):
+            // Answer immediately, off the main thread, for the tightest timing.
+            if let d = Wire.pong(t0: t0, host: clockNow()).encoded() {
+                try? session.send(d, toPeers: [peerID], with: .unreliable)
+            }
+            return
+        case .pong(let t0, let host):
+            clock.add(t0: t0, host: host, t1: t1)
+            return
+        default:
+            break
+        }
+        DispatchQueue.main.async { [weak self] in self?.handle(msg, from: peerID) }
+    }
+
+    func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
+
+    func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {
+        DispatchQueue.main.async { [weak self] in
+            self?.receivingProgress = progress
+            self?.receiveProgress = 0
+        }
+    }
+
+    func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {
+        // The temp file is deleted when this returns, so move it now.
+        var dest: URL?
+        if error == nil, let localURL {
+            let dir = Self.tracksDir
+            try? FileManager.default.removeItem(at: dir)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let d = dir.appendingPathComponent(resourceName)
+            if (try? FileManager.default.moveItem(at: localURL, to: d)) != nil { dest = d }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.finishedReceiving(resourceName, at: dest, error: error)
+        }
+    }
+}
+
+// MARK: - Finding each other
+
+extension PartySession: MCNearbyServiceAdvertiserDelegate {
+    func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didReceiveInvitationFromPeer peerID: MCPeerID, withContext context: Data?, invitationHandler: @escaping (Bool, MCSession?) -> Void) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.role == .host, let s = self.session,
+                  s.connectedPeers.count < Self.maxGuests else {
+                invitationHandler(false, nil)
+                return
+            }
+            invitationHandler(true, s)
+        }
+    }
+
+    func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
+        DispatchQueue.main.async { [weak self] in
+            self?.errorMessage = "Couldn't start hosting. Check that Local Network is allowed for SyncSpeaker in Settings."
+        }
+    }
+}
+
+extension PartySession: MCNearbyServiceBrowserDelegate {
+    func browser(_ browser: MCNearbyServiceBrowser, foundPeer peerID: MCPeerID, withDiscoveryInfo info: [String: String]?) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.role == .guest else { return }
+            if !self.foundHosts.contains(peerID) { self.foundHosts.append(peerID) }
+        }
+    }
+
+    func browser(_ browser: MCNearbyServiceBrowser, lostPeer peerID: MCPeerID) {
+        DispatchQueue.main.async { [weak self] in
+            self?.foundHosts.removeAll { $0 == peerID }
+        }
+    }
+
+    func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
+        DispatchQueue.main.async { [weak self] in
+            self?.errorMessage = "Couldn't search for hosts. Check that Local Network is allowed for SyncSpeaker in Settings."
+        }
+    }
+}

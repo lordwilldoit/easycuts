@@ -1,0 +1,39 @@
+name: SyncSpeaker
+options:
+  bundleIdPrefix: com.lordwilldoit
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  SyncSpeaker:
+    type: application
+    platform: iOS
+    sources: [SyncSpeaker]
+    info:
+      path: SyncSpeaker/Info.plist
+      properties:
+        CFBundleDisplayName: SyncSpeaker
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: SyncSpeaker connects to nearby iPhones so they can play music together.
+        NSBluetoothAlwaysUsageDescription: SyncSpeaker uses Bluetooth to find nearby iPhones.
+        NSBonjourServices: [_syncspkr._tcp, _syncspkr._udp]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UIUserInterfaceStyle: Dark
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.lordwilldoit.syncspeaker
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  SyncSpeaker:
+    build:
+      targets:
+        SyncSpeaker: all

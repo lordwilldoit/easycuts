@@ -1,0 +1,55 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    # Intel runner: the arm64 macOS pool was too busy to pick up jobs (Nov 2026).
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+
+      - name: Build app (unsigned)
+        run: |
+          xcodebuild build -project SyncSpeaker.xcodeproj -scheme SyncSpeaker \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" | tail -n 40
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SyncSpeaker.app Payload/
+          zip -qry SyncSpeaker.ipa Payload
+          ls -lh SyncSpeaker.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SyncSpeaker-ipa
+          path: SyncSpeaker.ipa
+
+      - name: Publish release (direct download link)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" SyncSpeaker.ipa \
+            --title "SyncSpeaker build ${{ github.run_number }}" \
+            --notes "Unsigned IPA — sideload with your usual tool." --latest
