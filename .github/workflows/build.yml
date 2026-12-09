@@ -14,8 +14,8 @@ defaults:
 
 jobs:
   build:
-    # Intel runner: the arm64 macOS pool was too busy to pick up jobs (Nov 2026).
-    runs-on: macos-15-intel
+
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
