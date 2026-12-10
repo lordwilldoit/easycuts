@@ -83,9 +83,7 @@ input[type=range]{width:100%;accent-color:var(--pink)}
       <div class="muted" style="margin-bottom:4px">Volume</div>
       <input type="range" id="vol" min="0" max="1" step="0.01" value="1">
       <div style="height:10px"></div>
-      <div class="muted" style="margin-bottom:6px">Speaker side</div>
-      <div class="seg" id="side"><button data-p="-1">Left</button><button data-p="0" class="on">Both</button><button data-p="1">Right</button></div>
-      <div style="height:12px"></div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">Use your phone's volume buttons. Music keeps playing when the screen locks.</div>
       <div class="row between"><span class="muted">Fine-tune timing</span><span class="muted" id="nudgeLbl">in sync</span></div>
       <input type="range" id="nudge" min="-250" max="250" step="5" value="0">
       <div class="row between" style="margin-top:10px">
@@ -109,6 +107,11 @@ const EMOJIS = ["🔥","🙌","😂","❤️","🕺","💯"];
 
 let lastSeq = -1, online = false, ctx = null, gainNode = null, panner = null, eqNodes = [], analyser = null;
 let buffer = null, src = null, track = null;
+// A plain <audio> element keeps playing when the phone locks (Web Audio gets frozen by Safari).
+const player = new Audio();
+player.preload = "auto"; player.playsInline = true; player.setAttribute("playsinline", "");
+if ("preservesPitch" in player) player.preservesPitch = true;
+let audioLead = 0.08, lastSeek = false, driftTimer = null, playStartTimer = null;
 let state = { playing: false, at: 0, pos: 0 };
 let samples = [], offset = 0, haveClock = false;
 let vol = 1, master = 1, globalDb = 0, nudge = 0;
@@ -134,6 +137,7 @@ $("#joinBtn").onclick = async () => {
   const blip = ctx.createBuffer(1, 1, 22050), b = ctx.createBufferSource();
   b.buffer = blip; b.connect(ctx.destination); b.start(0);
   if (ctx.resume) { try { await ctx.resume(); } catch (e) {} }
+  try { player.src = silentWav(); await player.play(); player.pause(); } catch (e) {}
   buildGraph();
   try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
   $("#joinView").classList.add("hidden");
@@ -166,6 +170,7 @@ function buildGraph() {
 
 function applyGain() {
   if (gainNode) gainNode.gain.value = vol * master * Math.pow(10, globalDb / 20);
+  try { player.volume = Math.min(1, vol * master); } catch (e) {}
   if (yt && ytReady && yt.setVolume) yt.setVolume(Math.round(vol * master * 100));
 }
 
@@ -246,7 +251,7 @@ function handle(m) {
       break;
     case "track": state = { playing: false, at: 0, pos: 0 }; loadTrack(m); break;
     case "play": state = { playing: true, at: m.at, pos: m.pos }; schedule(); break;
-    case "pause": state = { playing: false, at: 0, pos: m.pos }; stopAll(); ytPause(m.pos); break;
+    case "pause": state = { playing: false, at: 0, pos: m.pos }; stopAll(); safeSeek(m.pos); ytPause(m.pos); break;
     case "stop": clearTrack(); break;
     case "lightShow": lightLocalOff = false; setLight(m.on); break;
     case "theme": theme = m.index || 0; break;
@@ -268,6 +273,7 @@ function setGains(g) {
 // ---------- Tracks ----------
 function clearTrack() {
   track = null; buffer = null; stopAll(); ytStop();
+  try { player.removeAttribute("src"); player.load(); } catch (e) {}
   $("#song").textContent = "Waiting for the host…";
   $("#yt").style.display = "none"; $("#pulse").style.display = "";
 }
@@ -284,15 +290,19 @@ function loadTrack(t) {
   } else {
     $("#yt").style.display = "none"; $("#pulse").style.display = "";
     const id = t.id;
-    fetch("/song?id=" + encodeURIComponent(id))
-      .then(r => { if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); })
-      .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
-      .then(b => {
-        if (!track || track.id !== id) return;
-        buffer = b; track.ready = true; track.duration = b.duration;
-        updateStatus(); schedule();
-      })
-      .catch(() => { if (track && track.id === id) $("#status").textContent = "This browser couldn't load that song."; });
+    player.onloadedmetadata = () => {
+      if (!track || track.id !== id) return;
+      track.ready = true;
+      if (isFinite(player.duration)) track.duration = player.duration;
+      updateStatus(); schedule();
+    };
+    player.onerror = () => { if (track && track.id === id) $("#status").textContent = "This browser couldn't load that song."; };
+    player.src = "/song?id=" + encodeURIComponent(id);
+    player.load();
+    setTimeout(() => { if (track && track.id === id && !track.ready) { track.ready = true; updateStatus(); schedule(); } }, 2500);
+  }
+  if ("mediaSession" in navigator && window.MediaMetadata) {
+    try { navigator.mediaSession.metadata = new MediaMetadata({ title: t.name, artist: "SyncSpeaker party" }); } catch (e) {}
   }
   updateStatus();
 }
@@ -303,7 +313,35 @@ function timelinePos() {
   return h < state.at ? state.pos : state.pos + (h - state.at);
 }
 
-function stopAll() { if (src) { try { src.onended = null; src.stop(); } catch (e) {} src = null; } }
+function stopAll() {
+  clearTimeout(playStartTimer); clearInterval(driftTimer);
+  try { player.pause(); player.playbackRate = 1; } catch (e) {}
+}
+
+function safeSeek(t) { try { player.currentTime = Math.max(0, t); } catch (e) {} }
+
+function silentWav() {
+  const n = 2205, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+  const w = (o, str) => { for (let i = 0; i < str.length; i++) v.setUint8(o + i, str.charCodeAt(i)); };
+  w(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); w(8, "WAVE"); w(12, "fmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 22050, true); v.setUint32(28, 44100, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, "data"); v.setUint32(40, n * 2, true);
+  return URL.createObjectURL(new Blob([b], { type: "audio/wav" }));
+}
+
+// Keep the audio element on the shared timeline: big gaps get a seek,
+// small ones get a slight speed change so there's no audible jump.
+function drift() {
+  if (!track || track.kind !== "file" || !state.playing) return;
+  if (player.paused) { player.play().catch(() => {}); return; }
+  const expected = timelinePos() + nudge / 1000;
+  const diff = player.currentTime - expected;          // + ahead, - behind
+  if (lastSeek) { audioLead = Math.min(1, Math.max(0, audioLead - diff)); lastSeek = false; }
+  if (Math.abs(diff) > 0.25) { player.playbackRate = 1; safeSeek(expected + audioLead); lastSeek = true; }
+  else if (Math.abs(diff) > 0.015) player.playbackRate = Math.min(1.05, Math.max(0.95, 1 - diff));
+  else player.playbackRate = 1;
+}
 
 // Context time at which a sound will actually come out of the speaker at local time `localAt`.
 function ctxTimeFor(localAt) {
@@ -317,18 +355,17 @@ function ctxTimeFor(localAt) {
 function schedule() {
   if (!track || !state.playing || !haveClock) return;
   if (track.kind === "youtube") { ytPlay(); return; }
-  if (!buffer || !ctx) return;
   stopAll();
-  let when = ctxTimeFor(state.at - offset);
-  let pos = state.pos + nudge / 1000;
-  const earliest = ctx.currentTime + 0.05;
-  if (when < earliest) { pos += earliest - when; when = earliest; }
-  if (pos < 0) { when -= pos; pos = 0; }
-  if (pos >= buffer.duration) return;
-  src = ctx.createBufferSource();
-  src.buffer = buffer;
-  src.connect(eqNodes[0]);
-  src.start(when, pos);
+  const delay = (state.at - offset) - now();
+  const target = state.pos + nudge / 1000;
+  if (delay > 0.4) {
+    safeSeek(target);
+    playStartTimer = setTimeout(() => player.play().catch(() => {}), Math.max(0, (delay - audioLead) * 1000));
+  } else {
+    safeSeek(target - delay + audioLead);
+    player.play().catch(() => { $("#status").textContent = "Tap Re-sync to start the sound."; });
+  }
+  driftTimer = setInterval(drift, 500);
 }
 
 // ---------- YouTube ----------
@@ -412,12 +449,7 @@ $("#nudge").oninput = e => {
   $("#nudgeLbl").textContent = nudge === 0 ? "in sync" : nudge > 0 ? nudge + " ms earlier" : (-nudge) + " ms later";
 };
 $("#nudge").onchange = () => schedule();
-$("#resync").onclick = () => schedule();
-document.querySelectorAll("#side button").forEach(b => b.onclick = () => {
-  document.querySelectorAll("#side button").forEach(x => x.classList.remove("on"));
-  b.classList.add("on");
-  if (panner) panner.pan.value = +b.dataset.p;
-});
+$("#resync").onclick = () => { if (ctx && ctx.resume) ctx.resume(); schedule(); };
 $("#lightBtn").onclick = () => { lightLocalOff = false; showLight(true); };
 $("#lightX").onclick = () => { lightLocalOff = true; showLight(false); };
 
@@ -463,14 +495,12 @@ function themeColor(th, t, lv) {
 const tdata = new Uint8Array(1024);
 function frame() {
   // Loudness
-  if (track && track.kind === "youtube") {
+  if (false) {
     const beat = timelinePos() * 2;
     level = state.playing ? 0.45 + 0.5 * Math.exp(-(beat - Math.floor(beat)) * 6) : 0;
-  } else if (analyser && state.playing) {
-    analyser.getByteTimeDomainData(tdata);
-    let sum = 0; for (let i = 0; i < tdata.length; i++) { const v = (tdata[i] - 128) / 128; sum += v * v; }
-    const rms = Math.sqrt(sum / tdata.length), db = 20 * Math.log10(Math.max(rms, 1e-5));
-    level = Math.min(1, Math.max(0, (db + 50) / 50));
+  } else if (state.playing) {
+    const beat = timelinePos() * 2;
+    level = 0.45 + 0.5 * Math.exp(-(beat - Math.floor(beat)) * 6);
   } else level = 0;
   if (level > 0.55 && level > avg * 1.12) flash = 1;
   avg = avg * 0.92 + level * 0.08;

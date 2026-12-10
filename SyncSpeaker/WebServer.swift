@@ -138,7 +138,31 @@ final class WebServer {
         case "/song":
             songLock.lock(); let s = song; songLock.unlock()
             if let s, s.id == q("id"), let data = try? Data(contentsOf: s.url, options: .mappedIfSafe) {
-                send(c, type: s.mime, body: data)
+                // Safari's audio player asks for byte ranges and won't play without them.
+                let rangeLine = head.components(separatedBy: "\r\n")
+                    .first { $0.lowercased().hasPrefix("range:") }
+                if let rangeLine,
+                   let spec = rangeLine.split(separator: "=", maxSplits: 1).last,
+                   !data.isEmpty {
+                    let bounds = spec.split(separator: ",").first?.split(separator: "-", omittingEmptySubsequences: false) ?? []
+                    let total = data.count
+                    var start = Int(bounds.first?.trimmingCharacters(in: .whitespaces) ?? "") ?? -1
+                    var end = bounds.count > 1 ? (Int(bounds[1].trimmingCharacters(in: .whitespaces)) ?? total - 1) : total - 1
+                    if start < 0 {                     // "bytes=-500" = last 500 bytes
+                        start = max(0, total - (bounds.count > 1 ? (Int(bounds[1]) ?? 0) : 0))
+                        end = total - 1
+                    }
+                    end = min(end, total - 1)
+                    if start > end || start >= total {
+                        send(c, status: "416 Range Not Satisfiable", type: "text/plain", body: Data(),
+                             extra: "Content-Range: bytes */\(total)\r\n")
+                    } else {
+                        send(c, status: "206 Partial Content", type: s.mime, body: data.subdata(in: start..<(end + 1)),
+                             extra: "Content-Range: bytes \(start)-\(end)/\(total)\r\nAccept-Ranges: bytes\r\n")
+                    }
+                } else {
+                    send(c, type: s.mime, body: data, extra: "Accept-Ranges: bytes\r\n")
+                }
             } else {
                 send(c, status: "404 Not Found", type: "text/plain", body: Data("Not found".utf8))
             }
@@ -153,8 +177,8 @@ final class WebServer {
         send(c, type: "application/json", body: data)
     }
 
-    private func send(_ c: NWConnection, status: String = "200 OK", type: String, body: Data) {
-        let head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n"
+    private func send(_ c: NWConnection, status: String = "200 OK", type: String, body: Data, extra: String = "") {
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n" + extra
             + "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
         var d = Data(head.utf8)
         d.append(body)

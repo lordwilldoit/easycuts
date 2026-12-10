@@ -91,7 +91,7 @@ final class YouTubeEngine: NSObject, WKScriptMessageHandler {
         primed = false
         duration = 0
         seekLead = 0.2
-        webView.loadHTMLString(Self.html(id), baseURL: URL(string: "https://www.youtube.com"))
+        webView.loadHTMLString(Self.html(id), baseURL: URL(string: Self.appOrigin))
     }
 
     func stop() {
@@ -192,6 +192,10 @@ final class YouTubeEngine: NSObject, WKScriptMessageHandler {
         }
     }
 
+    /// YouTube requires apps that embed its player to identify themselves with their
+    /// bundle ID as an https origin; without it many videos refuse to play (errors 152/153).
+    static let appOrigin = "https://com.lordwilldoit.syncspeaker"
+
     private static func html(_ id: String) -> String {
         """
         <!doctype html><html><head>
@@ -205,7 +209,7 @@ final class YouTubeEngine: NSObject, WKScriptMessageHandler {
         function onYouTubeIframeAPIReady(){
           player = new YT.Player('p', {
             videoId: '\(id)', width: '100%', height: '100%',
-            playerVars: {playsinline:1, controls:0, disablekb:1, rel:0, fs:0, iv_load_policy:3, origin:'https://www.youtube.com'},
+            playerVars: {playsinline:1, controls:0, disablekb:1, rel:0, fs:0, iv_load_policy:3, origin:'\(appOrigin)', widget_referrer:'\(appOrigin)'},
             events: {
               onReady: function(){ post({e:'ready', d:player.getDuration()}); },
               onStateChange: function(ev){ post({e:'state', s:ev.data, d:player.getDuration()}); },
