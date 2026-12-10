@@ -99,7 +99,7 @@ input[type=range]{width:100%;accent-color:var(--pink)}
       <div class="muted" style="margin-bottom:4px">Volume</div>
       <input type="range" id="vol" min="0" max="1" step="0.01" value="1">
       <div style="height:10px"></div>
-      <div class="muted" style="font-size:12px;margin-bottom:10px">Use your phone's volume buttons. Music keeps playing when the screen locks.</div>
+      <div class="muted" style="font-size:12px;margin-bottom:10px">Tightest sync with the screen on. It keeps playing if you lock the phone, just a little looser.</div>
       <div class="row between"><span class="muted">Fine-tune timing</span><span class="muted" id="nudgeLbl">in sync</span></div>
       <input type="range" id="nudge" min="-250" max="250" step="5" value="0">
       <div class="row between" style="margin-top:10px">
@@ -178,7 +178,9 @@ document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState === "visible") {
     try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
     if (ctx && ctx.state !== "running") { try { await ctx.resume(); } catch (e) {} }
-    schedule();
+    schedule();                       // back to the precise engine
+  } else if (track && track.kind === "file" && state.playing) {
+    scheduleElement();                // hand off to the player iOS keeps running when locked
   }
 });
 
@@ -346,6 +348,16 @@ function loadTrack(t) {
     player.onerror = () => { if (track && track.id === id) $("#status").textContent = "This browser couldn't load that song."; };
     player.src = "/song?id=" + encodeURIComponent(id);
     player.load();
+    // Also decode the song for the precise engine used while the screen is on.
+    fetch("/song?id=" + encodeURIComponent(id), { cache: "no-store" })
+      .then(r => { if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); })
+      .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
+      .then(b => {
+        if (!track || track.id !== id) return;
+        buffer = b; track.ready = true; track.duration = b.duration;
+        updateStatus(); schedule();          // switches to the precise engine if playing
+      })
+      .catch(() => {});                       // the audio element still works without it
     setTimeout(() => { if (track && track.id === id && !track.ready) { track.ready = true; updateStatus(); schedule(); } }, 2500);
   }
   if ("mediaSession" in navigator && window.MediaMetadata) {
@@ -363,7 +375,10 @@ function timelinePos() {
 function stopAll() {
   clearTimeout(playStartTimer); clearInterval(driftTimer);
   try { player.pause(); player.playbackRate = 1; } catch (e) {}
+  if (src) { try { src.onended = null; src.stop(); } catch (e) {} src = null; }
 }
+
+function screenOn() { return document.visibilityState !== "hidden"; }
 
 function safeSeek(t) { try { player.currentTime = Math.max(0, t); } catch (e) {} }
 
@@ -381,6 +396,7 @@ function silentWav() {
 // measure for a few seconds, ignore small wobble, and correct rarely.
 function drift() {
   if (!track || track.kind !== "file" || !state.playing) return;
+  if (src) return;                                    // precise engine is playing; nothing to correct
   if (player.paused) { player.play().catch(() => {}); return; }
   const t = now();
   if (rateUntil && t < rateUntil) return;            // a correction is in progress
@@ -413,6 +429,27 @@ function ctxTimeFor(localAt) {
 function schedule() {
   if (!track || !state.playing || !haveClock) return;
   if (track.kind === "youtube") { ytPlay(); return; }
+  if (screenOn() && buffer && ctx) scheduleExact(); else scheduleElement();
+}
+
+// Screen on: sample-exact start through the audio engine. No buffering, no drift, no hitches.
+function scheduleExact() {
+  stopAll();
+  if (ctx.state !== "running" && ctx.resume) ctx.resume();
+  let when = ctxTimeFor(state.at - offset);
+  let pos = state.pos + nudge / 1000;
+  const earliest = ctx.currentTime + 0.05;
+  if (when < earliest) { pos += earliest - when; when = earliest; }
+  if (pos < 0) { when -= pos; pos = 0; }
+  if (pos >= buffer.duration) return;
+  src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(eqNodes[0]);
+  src.start(when, pos);
+}
+
+// Screen locked (or song not decoded yet): the audio element, which iOS keeps playing.
+function scheduleElement() {
   stopAll();
   diffs = []; rateUntil = 0;
   const delay = (state.at - offset) - now();
@@ -682,6 +719,11 @@ function frame(ts) {
   if (false) {
     const beat = timelinePos() * 2;
     level = state.playing ? 0.45 + 0.5 * Math.exp(-(beat - Math.floor(beat)) * 6) : 0;
+  } else if (src && analyser) {
+    analyser.getByteTimeDomainData(tdata);
+    let sum = 0; for (let i = 0; i < tdata.length; i++) { const v = (tdata[i] - 128) / 128; sum += v * v; }
+    const db = 20 * Math.log10(Math.max(Math.sqrt(sum / tdata.length), 1e-5));
+    level = Math.min(1, Math.max(0, (db + 50) / 50));
   } else if (state.playing) {
     const beat = timelinePos() * 2;
     level = 0.45 + 0.5 * Math.exp(-(beat - Math.floor(beat)) * 6);

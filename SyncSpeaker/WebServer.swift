@@ -200,10 +200,15 @@ final class WebServer {
 
     private func send(_ c: NWConnection, status: String = "200 OK", type: String, body: Data, extra: String = "") {
         let head = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\n" + extra
-            + "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+            + "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n"
         var d = Data(head.utf8)
         d.append(body)
-        c.send(content: d, isComplete: true, completion: .contentProcessed { _ in c.cancel() })
+        // Keep the connection open for the browser's next request: no new handshake each time,
+        // which makes clock pings faster and more even (better sync) and lightens the load.
+        c.send(content: d, isComplete: false, completion: .contentProcessed { [weak self] err in
+            if err != nil { c.cancel(); return }
+            self?.receiveRequest(c, buffer: Data())
+        })
     }
 
     private func pruneGuests() {
