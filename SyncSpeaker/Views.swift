@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import MultipeerConnectivity
 
@@ -109,8 +110,9 @@ struct HostView: View {
             }
             .padding(20)
         }
-        .fileImporter(isPresented: $picking, allowedContentTypes: [.audio]) { result in
-            if case .success(let url) = result { party.importSong(from: url) }
+        .sheet(isPresented: $picking) {
+            SongPicker { url in party.importSong(from: url) }
+                .ignoresSafeArea()
         }
     }
 
@@ -430,5 +432,33 @@ extension View {
                     RoundedRectangle(cornerRadius: 16).fill(Theme.card)
                 }
             }
+    }
+}
+
+/// Files picker that copies the song into the app. Accepts any file so
+/// nothing is greyed out; unplayable files get an error after picking.
+struct SongPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .item]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { return }
+            onPick(url)
+        }
     }
 }
