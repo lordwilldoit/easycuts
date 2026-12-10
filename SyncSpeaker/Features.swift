@@ -487,3 +487,49 @@ extension UIWindow {
         super.motionEnded(motion, with: event)
     }
 }
+
+// MARK: - Join from a browser
+
+struct WebJoinCard: View {
+    @EnvironmentObject var party: PartySession
+    @State private var showQR = true
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Join without the app").font(.headline)
+                    Spacer()
+                    Button { party.refreshWebURL() } label: { Image(systemName: "arrow.clockwise") }
+                }
+                if let url = party.webURL {
+                    Text("Anyone on the same Wi-Fi, or connected to this phone's Personal Hotspot, can scan this with their camera.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if let img = qrImage(url) {
+                        Image(uiImage: img)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: 220)
+                            .padding(12)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                            .frame(maxWidth: .infinity)
+                    }
+                    Text(url)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity)
+                    Text("They tap Join in the page, then the music plays on their phone too, with the light show and reactions. Works on Android and laptops as well.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Connect this phone to Wi-Fi or turn on Personal Hotspot, then tap refresh to get a join code.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { party.refreshWebURL() }
+    }
+}

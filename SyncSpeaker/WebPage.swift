@@ -1,0 +1,487 @@
+/// The page browser guests open. "__WSPORT__" is filled in by the server.
+enum WebPage {
+    static let html = #"""
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#140f33">
+<title>SyncSpeaker</title>
+<style>
+:root{--pink:#ff78ab;--violet:#734df2;--card:rgba(255,255,255,.07);--muted:rgba(255,255,255,.6)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%;background:linear-gradient(#140f33,#330d2e) fixed;color:#fff;font-family:-apple-system,system-ui,Segoe UI,Roboto,sans-serif}
+main{max-width:520px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:34px;font-weight:900;margin:8px 0 4px;letter-spacing:-.5px}
+.muted{color:var(--muted);font-size:14px}
+.card{background:var(--card);border-radius:20px;padding:18px;margin-top:16px}
+button{font:inherit;color:#fff;border:0;cursor:pointer}
+.big{width:100%;padding:16px;border-radius:16px;font-size:17px;font-weight:700;background:linear-gradient(90deg,var(--violet),var(--pink))}
+.ghost{background:var(--card);padding:10px 14px;border-radius:12px;font-weight:600}
+input[type=text]{width:100%;padding:12px;border-radius:12px;border:0;background:var(--card);color:#fff;font-size:16px}
+input[type=range]{width:100%;accent-color:var(--pink)}
+.row{display:flex;align-items:center;gap:10px}
+.between{justify-content:space-between}
+.seg{display:flex;background:var(--card);border-radius:10px;padding:3px}
+.seg button{flex:1;padding:8px;border-radius:8px;background:none;font-size:14px}
+.seg button.on{background:rgba(255,255,255,.18)}
+.emojis{display:flex;justify-content:center;gap:6px;margin-top:14px;flex-wrap:wrap}
+.emojis button{width:46px;height:46px;border-radius:50%;background:rgba(255,255,255,.08);font-size:24px}
+.bar{height:6px;background:rgba(255,255,255,.12);border-radius:3px;overflow:hidden;margin-top:14px}
+.bar div{height:100%;width:0;background:linear-gradient(90deg,var(--violet),var(--pink))}
+.times{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-top:4px;font-variant-numeric:tabular-nums}
+#song{font-size:20px;font-weight:800;text-align:center;margin-top:12px}
+#status{text-align:center}
+.pulse{width:120px;height:120px;border-radius:50%;margin:8px auto 0;background:linear-gradient(90deg,var(--violet),var(--pink));display:flex;align-items:center;justify-content:center;font-size:48px;transition:transform .1s}
+#yt{width:100%;aspect-ratio:16/9;border-radius:14px;overflow:hidden;background:#000;display:none;pointer-events:none}
+#yt iframe{width:100%;height:100%}
+.overlay{position:fixed;inset:0;display:none;align-items:center;justify-content:center;flex-direction:column;z-index:20;pointer-events:none;text-align:center;padding:24px}
+#banner{background:rgba(0,0,0,.55)}
+#banner .t{font-size:54px;font-weight:900;text-shadow:0 0 18px var(--pink);word-break:break-word}
+#count{background:rgba(0,0,0,.6)}
+#count .t{font-size:160px;font-weight:900;color:var(--pink);text-shadow:0 0 24px var(--pink)}
+#light{position:fixed;inset:0;z-index:15;display:none;flex-direction:column;justify-content:flex-end;align-items:center;padding:24px 16px 40px}
+#light .x{position:absolute;top:calc(env(safe-area-inset-top) + 12px);right:16px;width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,.3);font-size:18px}
+#lightsong{font-size:24px;font-weight:900;text-shadow:0 0 8px rgba(0,0,0,.6);text-align:center}
+#reacts{position:fixed;inset:0;pointer-events:none;z-index:30;overflow:hidden}
+.react{position:absolute;text-align:center;transition:transform 3s linear,opacity 3s linear}
+.react .e{font-size:48px}
+.react .n{font-size:11px;font-weight:700;background:rgba(0,0,0,.35);border-radius:10px;padding:2px 6px}
+.hidden{display:none!important}
+</style></head>
+<body>
+<main>
+  <section id="joinView">
+    <div class="pulse">🔊</div>
+    <h1 style="text-align:center">SyncSpeaker</h1>
+    <p class="muted" style="text-align:center">Join the party from your browser. Your phone becomes one of the speakers.</p>
+    <div class="card">
+      <div class="muted" style="margin-bottom:6px">Your name</div>
+      <input id="name" type="text" maxlength="30" autocomplete="off">
+      <div style="height:14px"></div>
+      <button class="big" id="joinBtn">Tap to join</button>
+      <p class="muted" style="font-size:12px;margin-bottom:0">Turn your ringer on and keep this page open on screen.</p>
+    </div>
+  </section>
+
+  <section id="partyView" class="hidden">
+    <div class="row between">
+      <div><h1>Joined</h1><div class="muted" id="conn">Connecting…</div></div>
+    </div>
+    <div class="card">
+      <div id="yt"><div id="ytp"></div></div>
+      <div class="pulse" id="pulse">🔊</div>
+      <div id="song">Waiting for the host…</div>
+      <div class="muted" id="status"></div>
+      <div class="bar"><div id="prog"></div></div>
+      <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+      <div class="emojis" id="emojiBar"></div>
+    </div>
+    <div class="card">
+      <div class="row between"><b>This phone</b><span class="muted" id="link"></span></div>
+      <div style="height:12px"></div>
+      <div class="muted" style="margin-bottom:4px">Volume</div>
+      <input type="range" id="vol" min="0" max="1" step="0.01" value="1">
+      <div style="height:10px"></div>
+      <div class="muted" style="margin-bottom:6px">Speaker side</div>
+      <div class="seg" id="side"><button data-p="-1">Left</button><button data-p="0" class="on">Both</button><button data-p="1">Right</button></div>
+      <div style="height:12px"></div>
+      <div class="row between"><span class="muted">Fine-tune timing</span><span class="muted" id="nudgeLbl">in sync</span></div>
+      <input type="range" id="nudge" min="-250" max="250" step="5" value="0">
+      <div class="row between" style="margin-top:10px">
+        <button class="ghost" id="resync">Re-sync</button>
+        <button class="ghost" id="lightBtn">Light show</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="light"><button class="x" id="lightX">✕</button><div id="lightsong"></div></div>
+<div class="overlay" id="banner"><div class="t"></div><div class="muted f"></div></div>
+<div class="overlay" id="count"><div class="t"></div></div>
+<div id="reacts"></div>
+
+<script>
+"use strict";
+const WSPORT = "__WSPORT__";
+const $ = s => document.querySelector(s);
+const EMOJIS = ["🔥","🙌","😂","❤️","🕺","💯"];
+
+let ws = null, ctx = null, gainNode = null, panner = null, eqNodes = [], analyser = null;
+let buffer = null, src = null, track = null;
+let state = { playing: false, at: 0, pos: 0 };
+let samples = [], offset = 0, haveClock = false, pings = 0, pingTimer = null;
+let vol = 1, master = 1, globalDb = 0, nudge = 0;
+let lightOn = false, lightLocalOff = false, theme = 0;
+let yt = null, ytReady = false, ytPrimed = false, ytApiLoaded = false, ytStartTimer = null, ytDrift = null, ytLead = 0.2, ytLastSeek = false;
+let countdownAt = null, wakeLock = null, level = 0, avg = 0, flash = 0;
+let myName = "";
+
+function now() { return performance.now() / 1000; }
+function hostNow() { return now() + offset; }
+function fmt(t) { t = Math.max(0, Math.floor(t || 0)); return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0"); }
+
+// ---------- Join ----------
+try { $("#name").value = localStorage.getItem("ssName") || ("Guest " + Math.floor(100 + Math.random() * 900)); }
+catch (e) { $("#name").value = "Guest " + Math.floor(100 + Math.random() * 900); }
+
+$("#joinBtn").onclick = async () => {
+  myName = ($("#name").value || "Guest").trim().slice(0, 30) || "Guest";
+  try { localStorage.setItem("ssName", myName); } catch (e) {}
+  const AC = window.AudioContext || window.webkitAudioContext;
+  ctx = new AC({ latencyHint: "playback" });
+  // Unlock audio on iOS with a silent blip inside the tap.
+  const blip = ctx.createBuffer(1, 1, 22050), b = ctx.createBufferSource();
+  b.buffer = blip; b.connect(ctx.destination); b.start(0);
+  if (ctx.resume) { try { await ctx.resume(); } catch (e) {} }
+  buildGraph();
+  try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+  $("#joinView").classList.add("hidden");
+  $("#partyView").classList.remove("hidden");
+  buildEmojiBar();
+  connect();
+  requestAnimationFrame(frame);
+};
+
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible") {
+    try { if (navigator.wakeLock) wakeLock = await navigator.wakeLock.request("screen"); } catch (e) {}
+    if (ctx && ctx.state !== "running") { try { await ctx.resume(); } catch (e) {} }
+    schedule();
+  }
+});
+
+function buildGraph() {
+  const specs = [["lowshelf", 120], ["peaking", 1500], ["highshelf", 8000]];
+  eqNodes = specs.map(([type, f]) => { const n = ctx.createBiquadFilter(); n.type = type; n.frequency.value = f; n.Q.value = 1; n.gain.value = 0; return n; });
+  panner = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+  gainNode = ctx.createGain();
+  analyser = ctx.createAnalyser(); analyser.fftSize = 1024;
+  let chain = [eqNodes[0], eqNodes[1], eqNodes[2]];
+  if (panner) chain.push(panner);
+  chain.push(gainNode, analyser, ctx.destination);
+  for (let i = 0; i < chain.length - 1; i++) chain[i].connect(chain[i + 1]);
+  applyGain();
+}
+
+function applyGain() {
+  if (gainNode) gainNode.gain.value = vol * master * Math.pow(10, globalDb / 20);
+  if (yt && ytReady && yt.setVolume) yt.setVolume(Math.round(vol * master * 100));
+}
+
+// ---------- Connection & clock ----------
+function connect() {
+  ws = new WebSocket("ws://" + location.hostname + ":" + WSPORT);
+  ws.onopen = () => {
+    $("#conn").textContent = "Connected";
+    send({ t: "hello", name: myName });
+    samples = []; pings = 0;
+    clearInterval(pingTimer);
+    pingTimer = setInterval(pingTick, 50);
+  };
+  ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } handle(m); };
+  ws.onclose = () => {
+    $("#conn").textContent = "Reconnecting…";
+    clearInterval(pingTimer);
+    setTimeout(connect, 1500);
+  };
+}
+
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+function pingTick() {
+  pings++;
+  if (pings > 40 && pings % 20 !== 0) return;   // fast burst, then once a second
+  send({ t: "ping", t0: now() });
+}
+
+function onPong(m) {
+  const t1 = now(), rtt = t1 - m.t0;
+  if (rtt < 0 || rtt > 0.6) return;
+  samples.push({ off: m.host - (m.t0 + t1) / 2, rtt });
+  if (samples.length > 80) samples.shift();
+  const best = samples.slice().sort((a, b) => a.rtt - b.rtt).slice(0, Math.max(3, samples.length >> 2));
+  const offs = best.map(s => s.off).sort((a, b) => a - b);
+  const wasNew = !haveClock;
+  offset = offs[offs.length >> 1];
+  haveClock = true;
+  $("#link").textContent = Math.round(best[0].rtt * 1000) + " ms link";
+  if (wasNew && samples.length >= 3) schedule();
+}
+
+// ---------- Messages ----------
+function handle(m) {
+  switch (m.t) {
+    case "pong": onPong(m); break;
+    case "state":
+      master = m.master ?? 1;
+      if (m.gains) setGains(m.gains);
+      theme = m.theme || 0;
+      state = { playing: !!m.playing, at: m.at || 0, pos: m.pos || 0 };
+      if (m.track) { if (!track || track.id !== m.track.id) loadTrack(m.track); else schedule(); }
+      else clearTrack();
+      setLight(!!m.lightShow);
+      if (m.countdownAt) countdownAt = m.countdownAt;
+      applyGain();
+      break;
+    case "track": state = { playing: false, at: 0, pos: 0 }; loadTrack(m); break;
+    case "play": state = { playing: true, at: m.at, pos: m.pos }; schedule(); break;
+    case "pause": state = { playing: false, at: 0, pos: m.pos }; stopAll(); ytPause(m.pos); break;
+    case "stop": clearTrack(); break;
+    case "lightShow": lightLocalOff = false; setLight(m.on); break;
+    case "theme": theme = m.index || 0; break;
+    case "master": master = m.v; applyGain(); break;
+    case "sound": setGains(m.gains); break;
+    case "banner": showBanner(m.text, m.from); break;
+    case "react": showReaction(m.emoji, m.from); break;
+    case "countdown": countdownAt = m.at; break;
+  }
+  updateStatus();
+}
+
+function setGains(g) {
+  if (!eqNodes.length || !g) return;
+  eqNodes[0].gain.value = g[0]; eqNodes[1].gain.value = g[1]; eqNodes[2].gain.value = g[2];
+  globalDb = g[3]; applyGain();
+}
+
+// ---------- Tracks ----------
+function clearTrack() {
+  track = null; buffer = null; stopAll(); ytStop();
+  $("#song").textContent = "Waiting for the host…";
+  $("#yt").style.display = "none"; $("#pulse").style.display = "";
+}
+
+function loadTrack(t) {
+  stopAll(); ytStop();
+  track = { id: t.id, name: t.name, kind: t.kind, videoID: t.videoID, duration: t.duration || 0, ready: false };
+  buffer = null;
+  $("#song").textContent = t.name;
+  $("#lightsong").textContent = t.name;
+  if (t.kind === "youtube") {
+    $("#yt").style.display = "block"; $("#pulse").style.display = "none";
+    ytLoad(t.videoID);
+  } else {
+    $("#yt").style.display = "none"; $("#pulse").style.display = "";
+    const id = t.id;
+    fetch("/song?id=" + encodeURIComponent(id))
+      .then(r => { if (!r.ok) throw new Error("http " + r.status); return r.arrayBuffer(); })
+      .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
+      .then(b => {
+        if (!track || track.id !== id) return;
+        buffer = b; track.ready = true; track.duration = b.duration;
+        updateStatus(); schedule();
+      })
+      .catch(() => { if (track && track.id === id) $("#status").textContent = "This browser couldn't load that song."; });
+  }
+  updateStatus();
+}
+
+function timelinePos() {
+  if (!state.playing) return state.pos;
+  const h = hostNow();
+  return h < state.at ? state.pos : state.pos + (h - state.at);
+}
+
+function stopAll() { if (src) { try { src.onended = null; src.stop(); } catch (e) {} src = null; } }
+
+// Context time at which a sound will actually come out of the speaker at local time `localAt`.
+function ctxTimeFor(localAt) {
+  if (ctx.getOutputTimestamp) {
+    const ts = ctx.getOutputTimestamp();
+    if (ts && ts.performanceTime > 0 && ts.contextTime > 0) return ts.contextTime + (localAt - ts.performanceTime / 1000);
+  }
+  return ctx.currentTime + (localAt - now()) - (ctx.outputLatency || ctx.baseLatency || 0);
+}
+
+function schedule() {
+  if (!track || !state.playing || !haveClock) return;
+  if (track.kind === "youtube") { ytPlay(); return; }
+  if (!buffer || !ctx) return;
+  stopAll();
+  let when = ctxTimeFor(state.at - offset);
+  let pos = state.pos + nudge / 1000;
+  const earliest = ctx.currentTime + 0.05;
+  if (when < earliest) { pos += earliest - when; when = earliest; }
+  if (pos < 0) { when -= pos; pos = 0; }
+  if (pos >= buffer.duration) return;
+  src = ctx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(eqNodes[0]);
+  src.start(when, pos);
+}
+
+// ---------- YouTube ----------
+function ytLoad(id) {
+  ytReady = false; ytPrimed = false;
+  const make = () => {
+    if (yt) { try { yt.destroy(); } catch (e) {} }
+    $("#yt").innerHTML = '<div id="ytp"></div>';
+    yt = new YT.Player("ytp", {
+      videoId: id, width: "100%", height: "100%",
+      playerVars: { playsinline: 1, controls: 0, disablekb: 1, rel: 0, fs: 0, iv_load_policy: 3 },
+      events: {
+        onReady: () => { yt.mute(); yt.playVideo(); },
+        onStateChange: ev => {
+          if (ev.data === 1 && !ytPrimed) {
+            ytPrimed = true; yt.pauseVideo(); yt.seekTo(0, true); yt.unMute();
+            setTimeout(() => { ytReady = true; track && (track.ready = true, track.duration = yt.getDuration()); applyGain(); updateStatus(); schedule(); }, 300);
+          }
+        },
+        onError: ev => { $("#status").textContent = "YouTube won't play this video here (error " + ev.data + ")."; }
+      }
+    });
+  };
+  if (window.YT && YT.Player) make();
+  else {
+    window.onYouTubeIframeAPIReady = make;
+    if (!ytApiLoaded) { ytApiLoaded = true; const s = document.createElement("script"); s.src = "https://www.youtube.com/iframe_api"; document.head.appendChild(s); }
+  }
+}
+
+function ytStop() {
+  clearTimeout(ytStartTimer); clearInterval(ytDrift);
+  if (yt) { try { yt.destroy(); } catch (e) {} yt = null; }
+  ytReady = false;
+}
+
+function ytPause(pos) {
+  clearTimeout(ytStartTimer); clearInterval(ytDrift);
+  if (yt && ytReady) { yt.pauseVideo(); yt.seekTo(Math.max(0, pos), true); }
+}
+
+function ytPlay() {
+  if (!yt || !ytReady) return;
+  clearTimeout(ytStartTimer); clearInterval(ytDrift);
+  const delay = (state.at - offset) - now();
+  const pos = state.pos + nudge / 1000;
+  if (delay > 0.15) {
+    yt.pauseVideo(); yt.seekTo(Math.max(0, pos), true);
+    ytStartTimer = setTimeout(() => yt && yt.playVideo(), delay * 1000);
+  } else {
+    yt.seekTo(Math.max(0, pos - delay + ytLead), true); yt.playVideo();
+  }
+  ytDrift = setInterval(() => {
+    if (!state.playing || !yt || !ytReady) return;
+    const expected = timelinePos() + nudge / 1000;
+    const diff = yt.getCurrentTime() - expected;
+    if (ytLastSeek) { ytLead = Math.min(1.2, Math.max(0, ytLead - diff)); ytLastSeek = false; }
+    if (Math.abs(diff) > 0.12) { yt.seekTo(Math.max(0, timelinePos() + nudge / 1000 + ytLead), true); ytLastSeek = true; }
+  }, 2000);
+}
+
+// ---------- UI ----------
+function updateStatus() {
+  let s = "";
+  if (!track) s = "";
+  else if (!track.ready) s = track.kind === "youtube" ? "Loading from YouTube…" : "Getting the song…";
+  else s = state.playing ? "Playing in sync" : "Paused";
+  $("#status").textContent = s;
+}
+
+function buildEmojiBar() {
+  const bar = $("#emojiBar"); bar.innerHTML = "";
+  EMOJIS.forEach(e => { const b = document.createElement("button"); b.textContent = e; b.onclick = () => send({ t: "react", emoji: e }); bar.appendChild(b); });
+}
+
+$("#vol").oninput = e => { vol = +e.target.value; applyGain(); };
+$("#nudge").oninput = e => {
+  nudge = +e.target.value;
+  $("#nudgeLbl").textContent = nudge === 0 ? "in sync" : nudge > 0 ? nudge + " ms earlier" : (-nudge) + " ms later";
+};
+$("#nudge").onchange = () => schedule();
+$("#resync").onclick = () => schedule();
+document.querySelectorAll("#side button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#side button").forEach(x => x.classList.remove("on"));
+  b.classList.add("on");
+  if (panner) panner.pan.value = +b.dataset.p;
+});
+$("#lightBtn").onclick = () => { lightLocalOff = false; showLight(true); };
+$("#lightX").onclick = () => { lightLocalOff = true; showLight(false); };
+
+function setLight(on) { lightOn = on; showLight(on && !lightLocalOff); }
+function showLight(on) { $("#light").style.display = on ? "flex" : "none"; }
+
+let bannerTimer = null;
+function showBanner(text, from) {
+  const el = $("#banner");
+  el.querySelector(".t").textContent = text;
+  el.querySelector(".f").textContent = from || "";
+  el.style.display = "flex";
+  clearTimeout(bannerTimer);
+  bannerTimer = setTimeout(() => el.style.display = "none", 6000);
+}
+
+function showReaction(emoji, from) {
+  const el = document.createElement("div");
+  el.className = "react";
+  el.innerHTML = '<div class="e"></div><div class="n"></div>';
+  el.querySelector(".e").textContent = emoji;
+  el.querySelector(".n").textContent = from || "";
+  el.style.left = (12 + Math.random() * 76) + "%";
+  el.style.top = "80%";
+  $("#reacts").appendChild(el);
+  requestAnimationFrame(() => requestAnimationFrame(() => { el.style.transform = "translateY(-55vh)"; el.style.opacity = "0"; }));
+  setTimeout(() => el.remove(), 3100);
+}
+
+function hsl(h, s, l) { return "hsl(" + Math.round(h * 360) + "," + Math.round(s * 100) + "%," + Math.round(l * 100) + "%)"; }
+function themeColor(th, t, lv) {
+  const l = 0.12 + 0.45 * lv;
+  const band = (lo, hi) => lo + (hi - lo) * (0.5 - 0.5 * Math.cos(t * 2 * Math.PI));
+  switch (th) {
+    case 1: return hsl([0.88, 0.52, 0.25][Math.floor(t * 3) % 3], 1, l);
+    case 2: return hsl(band(0, 0.11), 0.95, l);
+    case 3: return hsl(band(0.48, 0.66), 0.85, l);
+    case 4: return hsl(band(0.22, 0.42), 0.8, l);
+    default: return hsl(t, 0.85, l);
+  }
+}
+
+const tdata = new Uint8Array(1024);
+function frame() {
+  // Loudness
+  if (track && track.kind === "youtube") {
+    const beat = timelinePos() * 2;
+    level = state.playing ? 0.45 + 0.5 * Math.exp(-(beat - Math.floor(beat)) * 6) : 0;
+  } else if (analyser && state.playing) {
+    analyser.getByteTimeDomainData(tdata);
+    let sum = 0; for (let i = 0; i < tdata.length; i++) { const v = (tdata[i] - 128) / 128; sum += v * v; }
+    const rms = Math.sqrt(sum / tdata.length), db = 20 * Math.log10(Math.max(rms, 1e-5));
+    level = Math.min(1, Math.max(0, (db + 50) / 50));
+  } else level = 0;
+  if (level > 0.55 && level > avg * 1.12) flash = 1;
+  avg = avg * 0.92 + level * 0.08;
+  flash = Math.max(0, flash - 0.12);
+
+  // Progress
+  const pos = timelinePos(), dur = (track && track.duration) || 0;
+  $("#prog").style.width = (dur ? Math.min(100, pos / dur * 100) : 0) + "%";
+  $("#cur").textContent = fmt(Math.min(pos, dur || pos));
+  $("#dur").textContent = fmt(dur);
+  $("#pulse").style.transform = "scale(" + (1 + level * 0.15) + ")";
+
+  // Light show
+  if ($("#light").style.display === "flex") {
+    const hue = ((pos / 8) % 1 + 1) % 1;
+    const c = themeColor(theme, hue, level);
+    $("#light").style.background = flash > 0.05 ? "linear-gradient(rgba(255,255,255," + (flash * 0.7) + "),rgba(255,255,255," + (flash * 0.7) + ")), " + c : c;
+  }
+
+  // Countdown
+  const cd = $("#count");
+  if (countdownAt != null && haveClock) {
+    const left = countdownAt - hostNow();
+    if (left > -1.2) {
+      const n = Math.ceil(left);
+      cd.querySelector(".t").textContent = n > 0 ? Math.min(n, 3) : "DROP!";
+      cd.style.display = "flex";
+    } else { cd.style.display = "none"; countdownAt = null; }
+  } else cd.style.display = "none";
+
+  requestAnimationFrame(frame);
+}
+</script>
+</body></html>
+"""#
+}

@@ -107,13 +107,16 @@ struct HostView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Phones").font(.headline)
                         PeerLine(name: "\(party.displayName) (you)", detail: "Host", ok: true)
-                        if party.peers.isEmpty {
-                            Text("Waiting for phones to join… On each phone, open SyncSpeaker and tap Join a party.")
+                        if party.peers.isEmpty && party.webGuests.isEmpty {
+                            Text("Waiting for phones to join… Open SyncSpeaker and tap Join a party, or scan the QR code below from any browser.")
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
                         ForEach(party.peers) { p in
                             PeerLine(name: p.name, detail: detail(for: p), ok: isReady(p))
+                        }
+                        ForEach(party.webGuests.indices, id: \.self) { i in
+                            PeerLine(name: party.webGuests[i], detail: "Browser", ok: true)
                         }
                         if party.isPlaying && !party.peers.isEmpty {
                             Button { party.resyncEveryone() } label: {
@@ -124,6 +127,8 @@ struct HostView: View {
                         }
                     }
                 }
+
+                WebJoinCard()
 
                 if party.track != nil { QueueCard { picking = true } }
 

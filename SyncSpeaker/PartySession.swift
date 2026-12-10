@@ -84,6 +84,10 @@ final class PartySession: NSObject, ObservableObject {
     @Published private(set) var soundPreset: SoundPreset = .flat
     /// The YouTube player, shown in the now-playing card for YouTube tracks.
     let youtube = YouTubeEngine()
+    /// Lets phones without the app join from a browser.
+    let web = WebServer()
+    @Published private(set) var webGuests: [String] = []
+    @Published private(set) var webURL: String?
     var isYouTube: Bool { track?.youtubeID != nil }
     /// Positive = this phone plays a little earlier.
     @Published var nudgeMs: Double = 0
@@ -146,6 +150,13 @@ final class PartySession: NSObject, ObservableObject {
             self.trackEnded()
         }
         youtube.onError = { [weak self] msg in self?.errorMessage = msg }
+        web.snapshot = { [weak self] in self?.webSnapshot() ?? [:] }
+        web.onGuestsChanged = { [weak self] names in self?.webGuests = names }
+        web.onReaction = { [weak self] emoji, from in
+            guard let self, self.role == .host else { return }
+            self.addReaction(emoji, from: from)
+            self.broadcast(.react(emoji: emoji, from: from))
+        }
         youtube.expectedPosition = { [weak self] in
             guard let self, self.isPlaying, self.isYouTube else { return nil }
             return self.timelinePosition() + self.nudgeMs / 1000
@@ -178,6 +189,7 @@ final class PartySession: NSObject, ObservableObject {
         adv.startAdvertisingPeer()
         advertiser = adv
         role = .host
+        startWeb()
         setupRemoteControls()
         startUITimer()
         UIApplication.shared.isIdleTimerDisabled = true
@@ -237,6 +249,9 @@ final class PartySession: NSObject, ObservableObject {
         pendingRequests = [:]
         requestStatus = nil
         teardownRemoteControls()
+        web.stop()
+        webGuests = []
+        webURL = nil
         youtube.stop()
         soundPreset = .flat
         audio.preset = .flat
@@ -346,6 +361,8 @@ final class PartySession: NSObject, ObservableObject {
         track = TrackInfo(id: id, name: name, fileName: file)
         trackReady = true
         duration = audio.duration
+        web.setSong((id, dest, mimeType(forExtension: ext)))
+        if let t = track { web.forward(webTrack(t)) }
         for i in peers.indices { peers[i].readyTrackID = nil }
         for p in peers.map(\.peer) { sendTrack(to: p) }
         skipVoters = []
@@ -387,6 +404,7 @@ final class PartySession: NSObject, ObservableObject {
         let id = UUID().uuidString
         track = TrackInfo(id: id, name: title, fileName: "", youtubeID: vid)
         youtube.load(vid)
+        web.setSong(nil)
         for i in peers.indices { peers[i].readyTrackID = nil; peers[i].sendProgress = nil }
         broadcast(.youtube(id: id, videoID: vid, title: title))
         skipVoters = []
@@ -436,6 +454,69 @@ final class PartySession: NSObject, ObservableObject {
         soundPreset = preset
         audio.preset = preset
         if role == .host { broadcast(.sound(preset: preset.rawValue)) }
+    }
+
+    // MARK: - Browser guests
+
+    private func startWeb() {
+        do {
+            try web.start()
+            refreshWebURL()
+        } catch {
+            webURL = nil
+        }
+    }
+
+    /// Re-read this phone's address (after switching Wi-Fi or turning on the hotspot).
+    func refreshWebURL() {
+        guard web.isRunning, let ip = localIPAddress() else { webURL = nil; return }
+        webURL = "http://\(ip):\(WebServer.httpPort)"
+    }
+
+    private func webTrack(_ t: TrackInfo) -> [String: Any] {
+        ["t": "track", "id": t.id, "name": t.name,
+         "kind": t.youtubeID == nil ? "file" : "youtube",
+         "videoID": t.youtubeID ?? "", "duration": duration]
+    }
+
+    private static func gains(_ p: SoundPreset) -> [Double] {
+        let g = p.gains
+        return [Double(g.low), Double(g.mid), Double(g.high), Double(g.global)]
+    }
+
+    /// Everything a browser needs when it first connects.
+    private func webSnapshot() -> [String: Any] {
+        var d: [String: Any] = [
+            "t": "state",
+            "playing": isPlaying,
+            "at": anchorHost,
+            "pos": isPlaying ? anchorPos : pausedPos,
+            "lightShow": lightShowOn,
+            "theme": lightTheme,
+            "master": masterVolume,
+            "gains": Self.gains(soundPreset)
+        ]
+        if let t = track { d["track"] = webTrack(t) }
+        if let c = countdownAt, c > hostNow { d["countdownAt"] = c }
+        return d
+    }
+
+    private func webEvent(for msg: Wire) -> [String: Any]? {
+        switch msg {
+        case .play(_, let at, let pos): return ["t": "play", "at": at, "pos": pos]
+        case .pause(_, let pos): return ["t": "pause", "pos": pos]
+        case .stop: return ["t": "stop"]
+        case .youtube(let id, let vid, let title):
+            return ["t": "track", "id": id, "name": title, "kind": "youtube", "videoID": vid, "duration": 0]
+        case .lightShow(let on): return ["t": "lightShow", "on": on]
+        case .theme(let index, _): return ["t": "theme", "index": index]
+        case .banner(let text, let from): return ["t": "banner", "text": text, "from": from]
+        case .react(let emoji, let from): return ["t": "react", "emoji": emoji, "from": from]
+        case .countdown(let at): return ["t": "countdown", "at": at]
+        case .masterVolume(let v): return ["t": "master", "v": v]
+        case .sound(let raw): return ["t": "sound", "gains": Self.gains(SoundPreset(rawValue: raw) ?? .flat)]
+        default: return nil
+        }
     }
 
     // MARK: - Everyone-volume
@@ -854,6 +935,7 @@ final class PartySession: NSObject, ObservableObject {
     }
 
     private func broadcast(_ msg: Wire) {
+        if role == .host, let event = webEvent(for: msg) { web.forward(event) }
         guard let s = session else { return }
         send(msg, to: s.connectedPeers)
     }
@@ -910,6 +992,7 @@ final class PartySession: NSObject, ObservableObject {
 
         case (.host, .react(let emoji, let from)):
             addReaction(emoji, from: from)
+            web.forward(["t": "react", "emoji": emoji, "from": from])
             if let s = session {
                 send(.react(emoji: emoji, from: from), to: s.connectedPeers.filter { $0 != peer })
             }
