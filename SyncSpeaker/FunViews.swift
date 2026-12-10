@@ -179,7 +179,7 @@ struct SpectrumView: View {
     var height: CGFloat = 70
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
+        TimelineView(.animation(minimumInterval: 1.0 / 20, paused: !party.isPlaying)) { _ in
             let bars = party.spectrum()
             HStack(alignment: .bottom, spacing: 4) {
                 ForEach(bars.indices, id: \.self) { i in

@@ -225,8 +225,6 @@ struct NowPlayingCard: View {
     @EnvironmentObject var party: PartySession
     let controls: Bool
     let onPick: () -> Void
-    @State private var scrub: Double = 0
-    @State private var scrubbing = false
     @State private var ytSheet = false
 
     init(controls: Bool, onPick: @escaping () -> Void) {
@@ -264,27 +262,12 @@ struct NowPlayingCard: View {
                     } else if let p = party.receiveProgress, !party.trackReady {
                         ProgressView(value: p).tint(Theme.pink)
                     } else {
-                        VStack(spacing: 2) {
-                            Slider(value: controls ? $scrub : Binding.constant(party.position),
-                                   in: 0...max(party.duration, 1),
-                                   onEditingChanged: { editing in
-                                       scrubbing = editing
-                                       if !editing { party.seek(to: scrub) }
-                                   })
-                                .disabled(!controls)
-                            HStack {
-                                Text(formatTime(scrubbing ? scrub : party.position))
-                                Spacer()
-                                Text(formatTime(party.duration))
-                            }
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                        }
+                        ProgressSlider(controls: controls)
                     }
 
                     if controls {
                         HStack(spacing: 36) {
-                            Button { party.seek(to: party.position - 10) } label: {
+                            Button { party.seek(to: party.livePosition() - 10) } label: {
                                 Image(systemName: "gobackward.10").font(.title2)
                             }
                             Button { party.togglePlay() } label: {
@@ -329,7 +312,6 @@ struct NowPlayingCard: View {
             }
             .frame(maxWidth: .infinity)
         }
-        .onReceive(party.$position) { if !scrubbing { scrub = $0 } }
         .sheet(isPresented: $ytSheet) {
             YouTubeLinkSheet(title: "Play from YouTube") { party.addYouTube($0) }
         }
@@ -547,6 +529,37 @@ struct SongPicker: UIViewControllerRepresentable {
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             guard !urls.isEmpty else { return }
             onPick(urls)
+        }
+    }
+}
+
+/// Song progress. Redraws itself twice a second instead of the whole screen.
+struct ProgressSlider: View {
+    @EnvironmentObject var party: PartySession
+    let controls: Bool
+    @State private var scrub: Double = 0
+    @State private var scrubbing = false
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: party.isPlaying ? 0.5 : 60)) { _ in
+            let pos = party.livePosition()
+            VStack(spacing: 2) {
+                Slider(value: Binding(get: { scrubbing ? scrub : pos }, set: { scrub = $0 }),
+                       in: 0...max(party.duration, 1),
+                       onEditingChanged: { editing in
+                           if editing { scrub = pos }
+                           scrubbing = editing
+                           if !editing { party.seek(to: scrub) }
+                       })
+                    .disabled(!controls)
+                HStack {
+                    Text(formatTime(scrubbing ? scrub : pos))
+                    Spacer()
+                    Text(formatTime(party.duration))
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
         }
     }
 }

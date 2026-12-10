@@ -264,7 +264,13 @@ struct ReactionsOverlay: View {
     @EnvironmentObject var party: PartySession
 
     var body: some View {
-        TimelineView(.animation) { ctx in
+        if !party.reactions.isEmpty {
+            reactionsLayer
+        }
+    }
+
+    private var reactionsLayer: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
             GeometryReader { geo in
                 ForEach(party.reactions) { r in
                     let age = min(max(ctx.date.timeIntervalSince(r.born), 0), 3)
@@ -464,7 +470,7 @@ struct CountdownOverlay: View {
 
     var body: some View {
         if party.countdownAt != nil {
-            TimelineView(.animation) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { _ in
                 let left = party.countdownRemaining() ?? -10
                 if left > -1.2 {
                     let n = Int(ceil(left))
@@ -502,7 +508,8 @@ extension UIWindow {
 
 struct WebJoinCard: View {
     @EnvironmentObject var party: PartySession
-    @State private var showQR = true
+    @State private var qr: UIImage?
+    @State private var qrFor: String?
 
     var body: some View {
         Card {
@@ -516,7 +523,7 @@ struct WebJoinCard: View {
                     Text("Anyone on the same Wi-Fi, or connected to this phone's Personal Hotspot, can scan this with their camera.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    if let img = qrImage(url) {
+                    if let img = qr {
                         Image(uiImage: img)
                             .interpolation(.none)
                             .resizable()
@@ -540,6 +547,13 @@ struct WebJoinCard: View {
                 }
             }
         }
-        .onAppear { party.refreshWebURL() }
+        .onAppear { party.refreshWebURL(); makeQR() }
+        .onChange(of: party.webURL) { _ in makeQR() }
+    }
+
+    private func makeQR() {
+        guard let url = party.webURL, url != qrFor else { return }
+        qrFor = url
+        qr = qrImage(url)
     }
 }

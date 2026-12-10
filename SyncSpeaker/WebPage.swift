@@ -129,8 +129,11 @@ let buffer = null, src = null, track = null;
 // A plain <audio> element keeps playing when the phone locks (Web Audio gets frozen by Safari).
 const player = new Audio();
 player.preload = "auto"; player.playsInline = true; player.setAttribute("playsinline", "");
-if ("preservesPitch" in player) player.preservesPitch = true;
+// Tiny speed nudges sound cleaner as a plain resample than as time-stretching.
+if ("preservesPitch" in player) player.preservesPitch = false;
+if ("webkitPreservesPitch" in player) player.webkitPreservesPitch = false;
 let audioLead = 0.08, lastSeek = false, driftTimer = null, playStartTimer = null;
+let diffs = [], lastSeekAt = 0, rateUntil = 0;
 let state = { playing: false, at: 0, pos: 0 };
 let samples = [], offset = 0, haveClock = false;
 let vol = 1, master = 1, globalDb = 0, nudge = 0;
@@ -213,7 +216,8 @@ async function pollLoop() {
       const r = await fetch("/poll?id=" + CLIENT_ID + "&name=" + encodeURIComponent(myName) + "&since=" + lastSeq, { cache: "no-store" });
       const j = await r.json();
       setOnline(true);
-      (j.events || []).forEach(handle);
+      // One bad event must never stall the feed.
+      (j.events || []).forEach(e => { try { handle(e); } catch (err) { console.warn("event failed", e && e.t, err); } });
       if (typeof j.seq === "number") lastSeq = j.seq;
     } catch (e) {
       setOnline(false);
@@ -373,17 +377,28 @@ function silentWav() {
   return URL.createObjectURL(new Blob([b], { type: "audio/wav" }));
 }
 
-// Keep the audio element on the shared timeline: big gaps get a seek,
-// small ones get a slight speed change so there's no audible jump.
+// Keep the audio element on the shared timeline, gently:
+// measure for a few seconds, ignore small wobble, and correct rarely.
 function drift() {
   if (!track || track.kind !== "file" || !state.playing) return;
   if (player.paused) { player.play().catch(() => {}); return; }
-  const expected = timelinePos() + nudge / 1000;
-  const diff = player.currentTime - expected;          // + ahead, - behind
-  if (lastSeek) { audioLead = Math.min(1, Math.max(0, audioLead - diff)); lastSeek = false; }
-  if (Math.abs(diff) > 0.25) { player.playbackRate = 1; safeSeek(expected + audioLead); lastSeek = true; }
-  else if (Math.abs(diff) > 0.015) player.playbackRate = Math.min(1.05, Math.max(0.95, 1 - diff));
-  else player.playbackRate = 1;
+  const t = now();
+  if (rateUntil && t < rateUntil) return;            // a correction is in progress
+  if (rateUntil) { player.playbackRate = 1; rateUntil = 0; diffs = []; return; }
+  const diff = player.currentTime - (timelinePos() + nudge / 1000);   // + ahead, - behind
+  diffs.push(diff);
+  if (diffs.length < 6) return;                      // ~3 s of readings
+  const sorted = diffs.slice().sort((a, b) => a - b), med = sorted[sorted.length >> 1];
+  diffs = [];
+  if (lastSeek) { audioLead = Math.min(1, Math.max(0, audioLead - med)); lastSeek = false; }
+  if (Math.abs(med) > 0.3 && t - lastSeekAt > 6) {
+    lastSeekAt = t; lastSeek = true;
+    safeSeek(timelinePos() + nudge / 1000 + audioLead);
+  } else if (Math.abs(med) > 0.045) {
+    // 1% faster or slower until the gap closes (40 ms takes 4 s).
+    player.playbackRate = med > 0 ? 0.99 : 1.01;
+    rateUntil = t + Math.min(8, Math.abs(med) / 0.01);
+  }
 }
 
 // Context time at which a sound will actually come out of the speaker at local time `localAt`.
@@ -399,6 +414,7 @@ function schedule() {
   if (!track || !state.playing || !haveClock) return;
   if (track.kind === "youtube") { ytPlay(); return; }
   stopAll();
+  diffs = []; rateUntil = 0;
   const delay = (state.at - offset) - now();
   const target = state.pos + nudge / 1000;
   if (delay > 0.4) {
@@ -567,21 +583,24 @@ function buildGuess() {
 
 function renderGame() {
   const g = $("#game"), pb = $("#potatoBar");
-  g.className = "overlay"; pb.style.display = "none";
+  let cls = "overlay", bar = "";
   let show = null;
   if (guessRes) show = [guessRes.winner ? "🏆" : "🤷", guessRes.winner ? guessRes.winner + " got it!" : "Nobody got it", "It was “" + guessRes.answer + "”"];
-  else if (spot) { if (spot === myName) { show = ["🔦", "YOU!", ""]; g.classList.add("spot"); } else show = ["🔦", spot, "is in the spotlight"]; }
+  else if (spot) { if (spot === myName) { show = ["🔦", "YOU!", ""]; cls = "overlay spot"; } else show = ["🔦", spot, "is in the spotlight"]; }
   else if (potato && potatoBoom) show = ["💥", potato === myName ? "BOOM! You're out" : "BOOM!", potato === myName ? "" : potato + " is out"];
-  else if (potato && potato === myName) { show = ["💣", "You have the bomb!", "Pass it on…"]; g.classList.add("held"); }
+  else if (potato && potato === myName) { show = ["💣", "You have the bomb!", "Pass it on…"]; cls = "overlay held"; }
   else if (frozen) show = ["🧊", "FREEZE!", "Don't move…"];
-  if (potato && !potatoBoom && potato !== myName) { pb.textContent = "💣 " + potato + " has the bomb"; pb.style.display = "block"; }
+  if (potato && !potatoBoom && potato !== myName) bar = "💣 " + potato + " has the bomb";
+  setText("#potatoBar", bar);
+  setStyle(pb, "pb", "display", bar ? "block" : "none");
+  if (shown.gcls !== cls) { shown.gcls = cls; g.className = cls; }
   if (show) {
-    g.querySelector(".e").textContent = show[0]; g.querySelector(".t").textContent = show[1]; g.querySelector(".s").textContent = show[2];
-    g.style.display = "flex";
-  } else g.style.display = "none";
+    setText("#game .e", show[0]); setText("#game .t", show[1]); setText("#game .s", show[2]);
+  }
+  setStyle(g, "g", "display", show ? "flex" : "none");
   if (guessR) {
     const left = Math.max(0, guessR.ends - hostNow());
-    $("#guessLeft").textContent = hostNow() < guessR.at ? "Get ready…" : Math.ceil(left) + "s left";
+    setText("#guessLeft", hostNow() < guessR.at ? "Get ready…" : Math.ceil(left) + "s left");
   }
 }
 
@@ -651,7 +670,14 @@ function themeColor(th, t, lv) {
 }
 
 const tdata = new Uint8Array(1024);
-function frame() {
+const shown = {};
+function setText(sel, v) { if (shown[sel] !== v) { shown[sel] = v; $(sel).textContent = v; } }
+function setStyle(el, key, prop, v) { if (shown[key] !== v) { shown[key] = v; el.style[prop] = v; } }
+let lastFrame = 0;
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (ts - lastFrame < 33) return;                   // ~30 fps is plenty
+  lastFrame = ts;
   // Loudness
   if (false) {
     const beat = timelinePos() * 2;
@@ -666,20 +692,22 @@ function frame() {
 
   // Fades (Android/desktop browsers; iPhone browsers ignore page volume)
   try { const want = Math.min(1, vol * master * musicFade()); if (Math.abs(player.volume - want) > 0.02) player.volume = want; } catch (e) {}
-  // Visualizer bars (beat-driven)
-  const bars = $("#bars").children;
-  for (let i = 0; i < bars.length; i++) {
-    const v = state.playing ? Math.max(0, Math.min(1, level * (1 - i * 0.035) + 0.15 * Math.sin(timelinePos() * 3 + i * 0.9))) : 0;
-    bars[i].style.height = Math.max(4, v * 70) + "px";
+  // Visualizer bars (beat-driven), only while playing
+  if (state.playing || shown.barsOn) {
+    shown.barsOn = state.playing;
+    const bars = $("#bars").children, tp = timelinePos();
+    for (let i = 0; i < bars.length; i++) {
+      const v = state.playing ? Math.max(0, Math.min(1, level * (1 - i * 0.035) + 0.15 * Math.sin(tp * 3 + i * 0.9))) : 0;
+      bars[i].style.height = Math.round(Math.max(4, v * 70)) + "px";
+    }
   }
   renderGame();
 
   // Progress
   const pos = timelinePos(), dur = (track && track.duration) || 0;
-  $("#prog").style.width = (dur ? Math.min(100, pos / dur * 100) : 0) + "%";
-  $("#cur").textContent = fmt(Math.min(pos, dur || pos));
-  $("#dur").textContent = fmt(dur);
-  $("#pulse").style.transform = "scale(" + (1 + level * 0.15) + ")";
+  setStyle($("#prog"), "prog", "width", (dur ? Math.min(100, pos / dur * 100) : 0).toFixed(1) + "%");
+  setText("#cur", fmt(Math.min(pos, dur || pos)));
+  setText("#dur", fmt(dur));
 
   // Light show
   if ($("#light").style.display === "flex") {
@@ -694,12 +722,10 @@ function frame() {
     const left = countdownAt - hostNow();
     if (left > -1.2) {
       const n = Math.ceil(left);
-      cd.querySelector(".t").textContent = n > 0 ? Math.min(n, 3) : "DROP!";
-      cd.style.display = "flex";
-    } else { cd.style.display = "none"; countdownAt = null; }
-  } else cd.style.display = "none";
-
-  requestAnimationFrame(frame);
+      setText("#count .t", n > 0 ? String(Math.min(n, 3)) : "DROP!");
+      setStyle(cd, "cd", "display", "flex");
+    } else { setStyle(cd, "cd", "display", "none"); countdownAt = null; }
+  } else setStyle(cd, "cd", "display", "none");
 }
 </script>
 </body></html>

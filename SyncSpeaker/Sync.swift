@@ -130,6 +130,7 @@ final class SyncPlayer {
     private let fxNode = AVAudioPlayerNode()
     static let fxFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
     private var bands = [Double](repeating: 0, count: 16)
+    private var lastSpectrumAsk: Double = 0
     /// Fade (0...1) times duck (0...1) on the music only.
     var musicGain: Float = 1 { didSet { if abs(mix.outputVolume - musicGain) > 0.001 { mix.outputVolume = musicGain } } }
     private var file: AVAudioFile?
@@ -202,6 +203,11 @@ final class SyncPlayer {
         let rms = (sum / Float(n)).squareRoot()
         let db = 20 * log10(max(rms, 0.000_01))
         // 16 log-spaced bands (60 Hz – 12 kHz) with the Goertzel algorithm, for the visualizer.
+        // Skipped unless a visualizer asked for them in the last second.
+        guard clockNow() - lastSpectrumAsk < 1 else {
+            levelLock.lock(); levelDB = db; levelLock.unlock()
+            return
+        }
         let sr = Float(buffer.format.sampleRate)
         let count = min(n, 1024)
         var out = [Double](repeating: 0, count: 16)
@@ -232,6 +238,7 @@ final class SyncPlayer {
     func spectrum() -> [Double] {
         guard isPlaying else { return [Double](repeating: 0, count: 16) }
         levelLock.lock(); defer { levelLock.unlock() }
+        lastSpectrumAsk = clockNow()
         return bands
     }
 

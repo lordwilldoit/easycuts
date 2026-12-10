@@ -64,7 +64,8 @@ final class PartySession: NSObject, ObservableObject {
     @Published private(set) var trackReady = false
     @Published private(set) var receiveProgress: Double?
     @Published private(set) var isPlaying = false
-    @Published private(set) var position: Double = 0
+    /// Last known position; views read livePosition() on their own schedule instead.
+    private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var linkMs: Int?
     @Published var volume: Double = 1 { didSet { applyVolume() } }
@@ -157,6 +158,7 @@ final class PartySession: NSObject, ObservableObject {
     let torch = Torch()
     var autoPlayDeadline: Double?
     var lastHeal: Double = 0
+    var healMisses = 0
     var skipVoters = Set<MCPeerID>()
     var pendingRequests: [String: (name: String, from: String)] = [:]
     var remoteTargets: [Any] = []
@@ -965,12 +967,19 @@ final class PartySession: NSObject, ObservableObject {
 
     func uiTick() {
         if isPlaying { position = timelinePosition() }
+        if let c = countdownAt, hostNow > c + 1.5 { countdownAt = nil }
         // Self-heal: if this phone should be playing but its audio stopped, restart it on the timeline.
         if isPlaying, trackReady, !isYouTube, hostNow > anchorHost + 0.5,
-           timelinePosition() < duration - 1.5, !audio.isRendering,
-           clockNow() - lastHeal > 2 {
-            lastHeal = clockNow()
-            scheduleLocal()
+           timelinePosition() < duration - 1.5, !audio.isRendering {
+            healMisses += 1
+            // Only restart if the sound has really been stopped for a moment (two checks in a row).
+            if healMisses >= 2, clockNow() - lastHeal > 3 {
+                healMisses = 0
+                lastHeal = clockNow()
+                scheduleLocal()
+            }
+        } else {
+            healMisses = 0
         }
         if let p = receivingProgress { receiveProgress = p.fractionCompleted }
         if role == .host, peers.contains(where: { $0.sendProgress != nil }) { objectWillChange.send() }
