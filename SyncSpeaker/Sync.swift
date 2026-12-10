@@ -117,6 +117,8 @@ final class SyncPlayer {
     private let levelLock = NSLock()
 
     private(set) var isPlaying = false
+    /// True only when sound is really coming out (engine running and node playing).
+    var isRendering: Bool { engine.isRunning && node.isPlaying }
     var onFinish: (() -> Void)?
     /// Called when the audio route changes (headphones, Bluetooth) and playback had to restart.
     var onRouteRestart: (() -> Void)?
@@ -143,6 +145,15 @@ final class SyncPlayer {
         }
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             guard let self else { return }
+            try? self.engine.start()
+            if self.isPlaying { self.onRouteRestart?() }
+        }
+        // Phone calls, Siri, alarms: restart and re-lock when the interruption ends.
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
+            try? AVAudioSession.sharedInstance().setActive(true)
             try? self.engine.start()
             if self.isPlaying { self.onRouteRestart?() }
         }
@@ -243,6 +254,12 @@ final class SyncPlayer {
                              completionCallbackType: .dataPlayedBack) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.generation == gen else { return }
+                // The engine also fires this when it gets interrupted mid-song.
+                // Only treat it as the real end if we're actually near the end.
+                guard self.currentTime >= self.duration - 1.0 else {
+                    self.onRouteRestart?()
+                    return
+                }
                 self.isPlaying = false
                 self.pausedPos = 0
                 self.onFinish?()

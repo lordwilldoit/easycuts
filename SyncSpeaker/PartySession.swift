@@ -113,6 +113,7 @@ final class PartySession: NSObject, ObservableObject {
     private var pingTicks = 0
     private let torch = Torch()
     private var autoPlayDeadline: Double?
+    private var lastHeal: Double = 0
     private var skipVoters = Set<MCPeerID>()
     private var pendingRequests: [String: (name: String, from: String)] = [:]
     private var remoteTargets: [Any] = []
@@ -142,7 +143,11 @@ final class PartySession: NSObject, ObservableObject {
     override init() {
         displayName = UserDefaults.standard.string(forKey: "name") ?? "iPhone \(Int.random(in: 100...999))"
         super.init()
-        audio.onFinish = { [weak self] in self?.trackEnded() }
+        audio.onFinish = { [weak self] in
+            guard let self else { return }
+            // Follow the shared timeline, not this phone's player, to decide the song is over.
+            if self.timelinePosition() >= self.duration - 1.5 { self.trackEnded() } else { self.scheduleLocal() }
+        }
         audio.onRouteRestart = { [weak self] in self?.scheduleLocal() }
         youtube.onReady = { [weak self] in self?.youTubeReady() }
         youtube.onEnded = { [weak self] in
@@ -900,6 +905,13 @@ final class PartySession: NSObject, ObservableObject {
 
     private func uiTick() {
         if isPlaying { position = timelinePosition() }
+        // Self-heal: if this phone should be playing but its audio stopped, restart it on the timeline.
+        if isPlaying, trackReady, !isYouTube, hostNow > anchorHost + 0.5,
+           timelinePosition() < duration - 1.5, !audio.isRendering,
+           clockNow() - lastHeal > 2 {
+            lastHeal = clockNow()
+            scheduleLocal()
+        }
         if let p = receivingProgress { receiveProgress = p.fractionCompleted }
         if role == .host, peers.contains(where: { $0.sendProgress != nil }) { objectWillChange.send() }
         checkAutoPlay()

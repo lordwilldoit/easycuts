@@ -1,4 +1,4 @@
-/// The page browser guests open. "__WSPORT__" is filled in by the server.
+/// The page browser guests open.
 enum WebPage {
     static let html = #"""
 <!doctype html>
@@ -103,14 +103,14 @@ input[type=range]{width:100%;accent-color:var(--pink)}
 
 <script>
 "use strict";
-const WSPORT = "__WSPORT__";
+const CLIENT_ID = Math.random().toString(36).slice(2) + Date.now().toString(36);
 const $ = s => document.querySelector(s);
 const EMOJIS = ["🔥","🙌","😂","❤️","🕺","💯"];
 
-let ws = null, ctx = null, gainNode = null, panner = null, eqNodes = [], analyser = null;
+let lastSeq = -1, online = false, ctx = null, gainNode = null, panner = null, eqNodes = [], analyser = null;
 let buffer = null, src = null, track = null;
 let state = { playing: false, at: 0, pos: 0 };
-let samples = [], offset = 0, haveClock = false, pings = 0, pingTimer = null;
+let samples = [], offset = 0, haveClock = false;
 let vol = 1, master = 1, globalDb = 0, nudge = 0;
 let lightOn = false, lightLocalOff = false, theme = 0;
 let yt = null, ytReady = false, ytPrimed = false, ytApiLoaded = false, ytStartTimer = null, ytDrift = null, ytLead = 0.2, ytLastSeek = false;
@@ -169,50 +169,70 @@ function applyGain() {
   if (yt && ytReady && yt.setVolume) yt.setVolume(Math.round(vol * master * 100));
 }
 
-// ---------- Connection & clock ----------
-function connect() {
-  ws = new WebSocket("ws://" + location.hostname + ":" + WSPORT);
-  ws.onopen = () => {
-    $("#conn").textContent = "Connected";
-    send({ t: "hello", name: myName });
-    samples = []; pings = 0;
-    clearInterval(pingTimer);
-    pingTimer = setInterval(pingTick, 50);
-  };
-  ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } handle(m); };
-  ws.onclose = () => {
-    $("#conn").textContent = "Reconnecting…";
-    clearInterval(pingTimer);
-    setTimeout(connect, 1500);
-  };
+// ---------- Connection & clock (plain HTTP, same address as this page) ----------
+function connect() { pollLoop(); clockLoop(); }
+
+function setOnline(on) {
+  if (on === online) return;
+  online = on;
+  $("#conn").textContent = on ? "Connected" : "Reconnecting… keep this phone on the same Wi-Fi as the host";
 }
 
-function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
-
-function pingTick() {
-  pings++;
-  if (pings > 40 && pings % 20 !== 0) return;   // fast burst, then once a second
-  send({ t: "ping", t0: now() });
+async function pollLoop() {
+  for (;;) {
+    try {
+      const r = await fetch("/poll?id=" + CLIENT_ID + "&name=" + encodeURIComponent(myName) + "&since=" + lastSeq, { cache: "no-store" });
+      const j = await r.json();
+      setOnline(true);
+      (j.events || []).forEach(handle);
+      if (typeof j.seq === "number") lastSeq = j.seq;
+    } catch (e) {
+      setOnline(false);
+      await sleep(1000);
+    }
+    await sleep(250);
+  }
 }
 
-function onPong(m) {
-  const t1 = now(), rtt = t1 - m.t0;
-  if (rtt < 0 || rtt > 0.6) return;
-  samples.push({ off: m.host - (m.t0 + t1) / 2, rtt });
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+async function pingOnce() {
+  const t0 = now();
+  try {
+    const r = await fetch("/ping?x=" + Math.random(), { cache: "no-store" });
+    const j = await r.json();
+    onPong(t0, now(), j.host);
+  } catch (e) {}
+}
+
+async function clockLoop() {
+  for (let i = 0; i < 30; i++) { await pingOnce(); await sleep(40); }   // quick burst to lock on
+  for (;;) { await sleep(1500); await pingOnce(); }
+}
+
+function send(o) {
+  if (o.t === "react") fetch("/react?id=" + CLIENT_ID + "&emoji=" + encodeURIComponent(o.emoji), { cache: "no-store" }).catch(() => {});
+}
+
+function onPong(t0, t1, host) {
+  const rtt = t1 - t0;
+  if (!(rtt >= 0 && rtt < 1)) return;
+  samples.push({ off: host - (t0 + t1) / 2, rtt });
   if (samples.length > 80) samples.shift();
   const best = samples.slice().sort((a, b) => a.rtt - b.rtt).slice(0, Math.max(3, samples.length >> 2));
   const offs = best.map(s => s.off).sort((a, b) => a - b);
   const wasNew = !haveClock;
   offset = offs[offs.length >> 1];
-  haveClock = true;
-  $("#link").textContent = Math.round(best[0].rtt * 1000) + " ms link";
-  if (wasNew && samples.length >= 3) schedule();
+  if (samples.length >= 5) {
+    haveClock = true;
+    $("#link").textContent = Math.round(best[0].rtt * 1000) + " ms link";
+    if (wasNew) schedule();
+  }
 }
 
 // ---------- Messages ----------
 function handle(m) {
   switch (m.t) {
-    case "pong": onPong(m); break;
     case "state":
       master = m.master ?? 1;
       if (m.gains) setGains(m.gains);
