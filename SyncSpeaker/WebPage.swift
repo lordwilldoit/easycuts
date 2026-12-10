@@ -96,7 +96,7 @@ input[type=range]{width:100%;accent-color:var(--pink)}
   </section>
 </main>
 
-<div id="light"><button class="x" id="lightX">✕</button><div id="lightsong"></div></div>
+<div id="light"><button class="x" id="lightX">✕</button><div id="lightsong"></div><div class="emojis" id="lightEmojis"></div></div>
 <div class="overlay" id="banner"><div class="t"></div><div class="muted f"></div></div>
 <div class="overlay" id="count"><div class="t"></div></div>
 <div id="reacts"></div>
@@ -380,8 +380,10 @@ function updateStatus() {
 }
 
 function buildEmojiBar() {
-  const bar = $("#emojiBar"); bar.innerHTML = "";
-  EMOJIS.forEach(e => { const b = document.createElement("button"); b.textContent = e; b.onclick = () => send({ t: "react", emoji: e }); bar.appendChild(b); });
+  ["#emojiBar", "#lightEmojis"].forEach(sel => {
+    const bar = $(sel); bar.innerHTML = "";
+    EMOJIS.forEach(e => { const b = document.createElement("button"); b.textContent = e; b.onclick = () => send({ t: "react", emoji: e }); bar.appendChild(b); });
+  });
 }
 
 $("#vol").oninput = e => { vol = +e.target.value; applyGain(); };
