@@ -9,6 +9,7 @@ struct TrackInfo: Equatable {
     let id: String
     let name: String
     let fileName: String
+    var youtubeID: String? = nil
 }
 
 struct PeerRow: Identifiable {
@@ -24,8 +25,9 @@ struct PeerRow: Identifiable {
 struct QueuedSong: Identifiable {
     let id = UUID()
     let name: String
-    let url: URL
+    let url: URL?
     var by: String? = nil
+    var youtubeID: String? = nil
 }
 
 struct Banner: Equatable {
@@ -79,6 +81,10 @@ final class PartySession: NSObject, ObservableObject {
     @Published private(set) var seatTotal = 1
     @Published var vibrateOnBeat = false
     @Published private(set) var requestStatus: String?
+    @Published private(set) var soundPreset: SoundPreset = .flat
+    /// The YouTube player, shown in the now-playing card for YouTube tracks.
+    let youtube = YouTubeEngine()
+    var isYouTube: Bool { track?.youtubeID != nil }
     /// Positive = this phone plays a little earlier.
     @Published var nudgeMs: Double = 0
     @Published var errorMessage: String?
@@ -133,6 +139,17 @@ final class PartySession: NSObject, ObservableObject {
         displayName = UserDefaults.standard.string(forKey: "name") ?? "iPhone \(Int.random(in: 100...999))"
         super.init()
         audio.onFinish = { [weak self] in self?.trackEnded() }
+        audio.onRouteRestart = { [weak self] in self?.scheduleLocal() }
+        youtube.onReady = { [weak self] in self?.youTubeReady() }
+        youtube.onEnded = { [weak self] in
+            guard let self, self.isYouTube, self.isPlaying else { return }
+            self.trackEnded()
+        }
+        youtube.onError = { [weak self] msg in self?.errorMessage = msg }
+        youtube.expectedPosition = { [weak self] in
+            guard let self, self.isPlaying, self.isYouTube else { return nil }
+            return self.timelinePosition() + self.nudgeMs / 1000
+        }
     }
 
     // MARK: - Starting and leaving
@@ -220,6 +237,9 @@ final class PartySession: NSObject, ObservableObject {
         pendingRequests = [:]
         requestStatus = nil
         teardownRemoteControls()
+        youtube.stop()
+        soundPreset = .flat
+        audio.preset = .flat
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -263,7 +283,7 @@ final class PartySession: NSObject, ObservableObject {
 
     func removeFromQueue(_ song: QueuedSong) {
         queue.removeAll { $0.id == song.id }
-        try? FileManager.default.removeItem(at: song.url)
+        if let u = song.url { try? FileManager.default.removeItem(at: u) }
         updateRemoteAvailability()
     }
 
@@ -272,8 +292,14 @@ final class PartySession: NSObject, ObservableObject {
     private func advance(autoplay: Bool) {
         while !queue.isEmpty {
             let next = queue.removeFirst()
-            let ok = loadTrack(from: next.url, name: next.name)
-            try? FileManager.default.removeItem(at: next.url)
+            var ok = false
+            if let vid = next.youtubeID {
+                loadYouTube(vid, title: next.name)
+                ok = true
+            } else if let u = next.url {
+                ok = loadTrack(from: u, name: next.name)
+                try? FileManager.default.removeItem(at: u)
+            }
             if ok {
                 if autoplay {
                     // Wait for every phone to have the song (max 12 s), then play.
@@ -287,7 +313,7 @@ final class PartySession: NSObject, ObservableObject {
 
     private func checkAutoPlay() {
         guard role == .host, let deadline = autoPlayDeadline, let t = track else { return }
-        let allReady = peers.allSatisfy { $0.readyTrackID == t.id }
+        let allReady = trackReady && peers.allSatisfy { $0.readyTrackID == t.id }
         if allReady || clockNow() > deadline {
             autoPlayDeadline = nil
             play()
@@ -303,6 +329,7 @@ final class PartySession: NSObject, ObservableObject {
         let dir = Self.tracksDir
         let dest = dir.appendingPathComponent(file)
         audio.unload()
+        youtube.stop()
         do {
             try? FileManager.default.removeItem(at: dir)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -328,9 +355,95 @@ final class PartySession: NSObject, ObservableObject {
         return true
     }
 
+    // MARK: - YouTube
+
+    /// Host: play a YouTube link now, or queue it if something is already loaded.
+    func addYouTube(_ link: String, by: String? = nil) {
+        guard role == .host, let vid = youTubeID(from: link) else {
+            if role == .host { errorMessage = "That doesn't look like a YouTube link." }
+            return
+        }
+        fetchYouTubeTitle(vid) { [weak self] title in
+            self?.queueYouTube(vid, title: title ?? "YouTube video", by: by)
+        }
+    }
+
+    private func queueYouTube(_ vid: String, title: String, by: String?) {
+        guard role == .host else { return }
+        if track == nil {
+            loadYouTube(vid, title: title)
+        } else {
+            queue.append(QueuedSong(name: title, url: nil, by: by, youtubeID: vid))
+            updateRemoteAvailability()
+            if let by { showBanner("\(by) added a video", from: title) }
+        }
+    }
+
+    private func loadYouTube(_ vid: String, title: String) {
+        autoPlayDeadline = nil
+        audio.unload()
+        try? FileManager.default.removeItem(at: Self.tracksDir)
+        resetTrackState()
+        let id = UUID().uuidString
+        track = TrackInfo(id: id, name: title, fileName: "", youtubeID: vid)
+        youtube.load(vid)
+        for i in peers.indices { peers[i].readyTrackID = nil; peers[i].sendProgress = nil }
+        broadcast(.youtube(id: id, videoID: vid, title: title))
+        skipVoters = []
+        broadcastVotes()
+        updateRemoteAvailability()
+        updateNowPlaying()
+    }
+
+    /// Guests: ask the host to play a YouTube link.
+    func requestYouTube(_ link: String) {
+        guard role == .guest, let host = connectedHost, let vid = youTubeID(from: link) else {
+            requestStatus = "That doesn't look like a YouTube link."
+            return
+        }
+        let me = myPeer.displayName
+        requestStatus = "Sending the video to the host…"
+        fetchYouTubeTitle(vid) { [weak self] title in
+            guard let self else { return }
+            let name = title ?? "YouTube video"
+            self.send(.requestYouTube(videoID: vid, title: name, from: me), to: [host])
+            self.requestStatus = "Sent “\(name)” to the host’s queue ✓"
+        }
+    }
+
+    /// The YouTube player on this phone finished loading the video.
+    private func youTubeReady() {
+        guard let t = track, t.youtubeID != nil else { return }
+        trackReady = true
+        duration = youtube.duration
+        youtube.volume = volume * masterVolume
+        if role == .host {
+            checkAutoPlay()
+        } else if let host = connectedHost {
+            send(.ready(id: t.id), to: [host])
+        }
+        if let p = pendingPlay, p.id == t.id {
+            startTimeline(id: p.id, at: p.at, position: p.position)
+        } else if !isPlaying {
+            youtube.pause(at: pausedPos)
+        }
+    }
+
+    // MARK: - Sound (EQ)
+
+    /// Host: apply a sound preset on every phone.
+    func setSound(_ preset: SoundPreset) {
+        soundPreset = preset
+        audio.preset = preset
+        if role == .host { broadcast(.sound(preset: preset.rawValue)) }
+    }
+
     // MARK: - Everyone-volume
 
-    private func applyVolume() { audio.volume = Float(volume * masterVolume) }
+    private func applyVolume() {
+        audio.volume = Float(volume * masterVolume)
+        youtube.volume = volume * masterVolume
+    }
 
     /// Host: turn every phone up or down together.
     func setMasterVolume(_ v: Double, broadcastNow: Bool) {
@@ -544,7 +657,14 @@ final class PartySession: NSObject, ObservableObject {
     }
 
     /// Loudness 0...1 of this phone's audio right now.
-    func level() -> Double { audio.level() }
+    func level() -> Double {
+        guard isYouTube else { return audio.level() }
+        // No access to YouTube's audio, so pulse at ~120 BPM on the shared timeline.
+        guard isPlaying else { return 0 }
+        let beat = timelinePosition() * 2
+        let phase = beat - floor(beat)
+        return 0.45 + 0.5 * exp(-phase * 6)
+    }
 
     /// Position on the shared timeline; the same on every phone, so colors match.
     func livePosition() -> Double { timelinePosition() }
@@ -580,6 +700,10 @@ final class PartySession: NSObject, ObservableObject {
 
     private func sendTrack(to peer: MCPeerID) {
         guard let s = session, let t = track else { return }
+        if let vid = t.youtubeID {
+            send(.youtube(id: t.id, videoID: vid, title: t.name), to: [peer])
+            return
+        }
         send(.track(id: t.id, name: t.name, file: t.fileName), to: [peer])
         let url = Self.tracksDir.appendingPathComponent(t.fileName)
         let prog = s.sendResource(at: url, withName: t.fileName, toPeer: peer) { [weak self] err in
@@ -648,7 +772,11 @@ final class PartySession: NSObject, ObservableObject {
     /// (Re)start this phone's audio on the shared timeline with the latest clock estimate.
     private func scheduleLocal() {
         guard isPlaying, trackReady else { return }
-        audio.play(from: anchorPos + nudgeMs / 1000, atLocal: anchorHost - offset)
+        if isYouTube {
+            youtube.play(from: anchorPos + nudgeMs / 1000, atLocal: anchorHost - offset)
+        } else {
+            audio.play(from: anchorPos + nudgeMs / 1000, atLocal: anchorHost - offset)
+        }
     }
 
     /// Re-lock just this phone (after changing the sync nudge, or if it sounds off).
@@ -660,7 +788,7 @@ final class PartySession: NSObject, ObservableObject {
         pausedPos = pos
         anchorPos = pos
         position = pos
-        audio.pause(at: pos)
+        if isYouTube { youtube.pause(at: pos) } else { audio.pause(at: pos) }
         updateNowPlaying()
     }
 
@@ -800,9 +928,24 @@ final class PartySession: NSObject, ObservableObject {
         case (.host, .report(let ms)):
             if let i = peers.firstIndex(where: { $0.peer == peer }) { peers[i].rttMs = ms }
 
+        case (.guest, .youtube(let id, let vid, let title)):
+            iVotedSkip = false
+            skipVotes = 0
+            audio.unload()
+            resetTrackState()
+            track = TrackInfo(id: id, name: title, fileName: "", youtubeID: vid)
+            youtube.load(vid)
+
+        case (.guest, .sound(let raw)):
+            setSound(SoundPreset(rawValue: raw) ?? .flat)
+
+        case (.host, .requestYouTube(let vid, let title, let from)):
+            queueYouTube(vid, title: title, by: from)
+
         case (.guest, .track(let id, let name, let file)):
             iVotedSkip = false
             skipVotes = 0
+            youtube.stop()
             audio.unload()
             resetTrackState()
             track = TrackInfo(id: id, name: name, fileName: file)
@@ -814,6 +957,7 @@ final class PartySession: NSObject, ObservableObject {
             applyPause(pos)
 
         case (.guest, .stop):
+            youtube.stop()
             audio.unload()
             resetTrackState()
             track = nil
@@ -850,6 +994,7 @@ final class PartySession: NSObject, ObservableObject {
     private func hostLost(wasConnected: Bool) {
         pingTimer?.invalidate(); pingTimer = nil
         audio.unload()
+        youtube.stop()
         clock.reset()
         resetTrackState()
         track = nil
@@ -882,6 +1027,7 @@ extension PartySession: MCSessionDelegate {
                     self.sendTrack(to: peerID)
                     if self.lightShowOn { self.send(.lightShow(on: true), to: [peerID]) }
                     self.send(.theme(index: self.lightTheme, wave: self.waveOn), to: [peerID])
+                    if self.soundPreset != .flat { self.send(.sound(preset: self.soundPreset.rawValue), to: [peerID]) }
                     if self.masterVolume < 1 { self.send(.masterVolume(self.masterVolume), to: [peerID]) }
                     self.sendSeats()
                     self.broadcastVotes()

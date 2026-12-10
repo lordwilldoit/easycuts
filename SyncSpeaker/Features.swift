@@ -12,6 +12,7 @@ func sideName(_ pan: Double) -> String {
 struct QueueCard: View {
     @EnvironmentObject var party: PartySession
     let onAdd: () -> Void
+    @State private var ytSheet = false
 
     var body: some View {
         Card {
@@ -36,6 +37,9 @@ struct QueueCard: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(width: 18)
+                        if song.youtubeID != nil {
+                            Image(systemName: "play.rectangle.fill").foregroundStyle(.red)
+                        }
                         VStack(alignment: .leading, spacing: 1) {
                             Text(song.name).lineLimit(1)
                             if let by = song.by {
@@ -49,10 +53,20 @@ struct QueueCard: View {
                         .buttonStyle(.plain)
                     }
                 }
-                Button(action: onAdd) {
-                    Label("Add songs", systemImage: "plus.circle.fill").font(.subheadline.weight(.semibold))
+                HStack {
+                    Button(action: onAdd) {
+                        Label("Add songs", systemImage: "plus.circle.fill")
+                    }
+                    Spacer()
+                    Button { ytSheet = true } label: {
+                        Label("Add YouTube", systemImage: "play.rectangle.fill")
+                    }
                 }
+                .font(.subheadline.weight(.semibold))
             }
+        }
+        .sheet(isPresented: $ytSheet) {
+            YouTubeLinkSheet(title: "Add from YouTube") { party.addYouTube($0) }
         }
     }
 }
@@ -296,6 +310,22 @@ struct EveryoneCard: View {
         Card {
             VStack(alignment: .leading, spacing: 14) {
                 Text("Everyone").font(.headline)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Sound").font(.subheadline)
+                        Spacer()
+                        if party.isYouTube {
+                            Text("Not for YouTube").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Picker("Sound", selection: Binding(
+                        get: { party.soundPreset },
+                        set: { party.setSound($0) })
+                    ) {
+                        ForEach(SoundPreset.allCases, id: \.self) { p in Text(p.name).tag(p) }
+                    }
+                    .pickerStyle(.segmented)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text("All phones volume").font(.subheadline)
@@ -345,12 +375,17 @@ struct EveryoneCard: View {
 struct GuestActionsCard: View {
     @EnvironmentObject var party: PartySession
     @State private var picking = false
+    @State private var ytSheet = false
 
     var body: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
                 Button { picking = true } label: {
                     Label("Request a song", systemImage: "music.note.list")
+                        .bigButton(filled: false)
+                }
+                Button { ytSheet = true } label: {
+                    Label("Request a YouTube video", systemImage: "play.rectangle.fill")
                         .bigButton(filled: false)
                 }
                 if let s = party.requestStatus {
@@ -378,6 +413,9 @@ struct GuestActionsCard: View {
         .sheet(isPresented: $picking) {
             SongPicker { urls in party.requestSongs(urls) }
                 .ignoresSafeArea()
+        }
+        .sheet(isPresented: $ytSheet) {
+            YouTubeLinkSheet(title: "Request from YouTube") { party.requestYouTube($0) }
         }
     }
 }

@@ -216,6 +216,7 @@ struct NowPlayingCard: View {
     let onPick: () -> Void
     @State private var scrub: Double = 0
     @State private var scrubbing = false
+    @State private var ytSheet = false
 
     init(controls: Bool, onPick: @escaping () -> Void) {
         self.controls = controls
@@ -225,8 +226,15 @@ struct NowPlayingCard: View {
     var body: some View {
         Card {
             VStack(spacing: 16) {
-                SpeakerPulse(active: party.isPlaying, size: 110)
-                    .padding(.top, 4)
+                if party.isYouTube {
+                    YouTubePlayerView(webView: party.youtube.webView)
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                        .allowsHitTesting(false)
+                } else {
+                    SpeakerPulse(active: party.isPlaying, size: 110)
+                        .padding(.top, 4)
+                }
 
                 if let t = party.track {
                     VStack(spacing: 4) {
@@ -237,7 +245,9 @@ struct NowPlayingCard: View {
                         Text(status).font(.footnote).foregroundStyle(.secondary)
                     }
 
-                    if let p = party.receiveProgress, !party.trackReady {
+                    if party.isYouTube && !party.trackReady {
+                        ProgressView().tint(Theme.pink)
+                    } else if let p = party.receiveProgress, !party.trackReady {
                         ProgressView(value: p).tint(Theme.pink)
                     } else {
                         VStack(spacing: 2) {
@@ -290,6 +300,9 @@ struct NowPlayingCard: View {
                     Button(action: onPick) {
                         Label("Choose songs", systemImage: "music.note.list").bigButton(filled: true)
                     }
+                    Button { ytSheet = true } label: {
+                        Label("Play from YouTube", systemImage: "play.rectangle.fill").bigButton(filled: false)
+                    }
                     Text("MP3, M4A, WAV or AIFF. Apple Music and Spotify songs are protected and can't be shared.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -303,10 +316,14 @@ struct NowPlayingCard: View {
             .frame(maxWidth: .infinity)
         }
         .onReceive(party.$position) { if !scrubbing { scrub = $0 } }
+        .sheet(isPresented: $ytSheet) {
+            YouTubeLinkSheet(title: "Play from YouTube") { party.addYouTube($0) }
+        }
     }
 
     private var status: String {
         if !party.trackReady {
+            if party.isYouTube { return "Loading from YouTube…" }
             if let p = party.receiveProgress { return "Getting the song… \(Int(p * 100))%" }
             return "Getting the song…"
         }
@@ -328,6 +345,11 @@ struct ThisPhoneCard: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(ms < 30 ? Color.green : Color.orange)
                     }
+                }
+                if party.role == .guest && party.soundPreset != .flat {
+                    Label("Sound: \(party.soundPreset.name)", systemImage: "slider.vertical.3")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
                 if party.role == .guest {
                     Label("Playing: \(sideName(party.myPan))", systemImage: "hifispeaker")

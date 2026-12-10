@@ -34,6 +34,11 @@ enum Wire: Codable {
     /// This phone's place in the room, for the wave light effect.
     case seat(index: Int, total: Int)
     case masterVolume(Double)
+    case sound(preset: Int)
+    /// Play a YouTube video instead of a file.
+    case youtube(id: String, videoID: String, title: String)
+    /// Guest asks the host to queue a YouTube video.
+    case requestYouTube(videoID: String, title: String, from: String)
 
     func encoded() -> Data? { try? JSONEncoder().encode(self) }
     static func decode(_ data: Data) -> Wire? { try? JSONDecoder().decode(Wire.self, from: data) }
@@ -69,20 +74,103 @@ final class ClockEstimator {
     }
 }
 
-/// AVAudioPlayer that can start at an exact moment on the local clock.
-final class SyncPlayer: NSObject, AVAudioPlayerDelegate {
-    private(set) var player: AVAudioPlayer?
+/// Sound presets the host can apply to every phone.
+enum SoundPreset: Int, CaseIterable {
+    case flat, bass, vocal, party, treble
+
+    var name: String {
+        switch self {
+        case .flat: return "Flat"
+        case .bass: return "Bass"
+        case .vocal: return "Vocal"
+        case .party: return "Party"
+        case .treble: return "Treble"
+        }
+    }
+
+    /// (low shelf, mid, high shelf, overall) in dB. Overall is lowered when boosting to avoid distortion.
+    var gains: (low: Float, mid: Float, high: Float, global: Float) {
+        switch self {
+        case .flat: return (0, 0, 0, 0)
+        case .bass: return (12, -1, 1, -6)
+        case .vocal: return (-3, 5, 2, -3)
+        case .party: return (8, -2, 6, -6)
+        case .treble: return (-2, 0, 9, -4)
+        }
+    }
+}
+
+/// Audio engine player that starts at an exact moment on the local clock,
+/// with an equalizer for bass boost and other presets.
+final class SyncPlayer {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+    /// Node volume and pan only apply at a mixer, so the player feeds a small mixer before the EQ.
+    private let mix = AVAudioMixerNode()
+    private let eq = AVAudioUnitEQ(numberOfBands: 3)
+    private var file: AVAudioFile?
+    private var generation = 0
+    private var startPos: Double = 0
+    private var startHost: Double = 0
+    private var pausedPos: Double = 0
+    private var levelDB: Float = -80
+    private let levelLock = NSLock()
+
+    private(set) var isPlaying = false
     var onFinish: (() -> Void)?
-    var volume: Float = 1 { didSet { player?.volume = volume } }
-    var pan: Float = 0 { didSet { player?.pan = pan } }
+    /// Called when the audio route changes (headphones, Bluetooth) and playback had to restart.
+    var onRouteRestart: (() -> Void)?
+    var volume: Float = 1 { didSet { node.volume = volume } }
+    var pan: Float = 0 { didSet { node.pan = pan } }
+    var preset: SoundPreset = .flat { didSet { applyPreset() } }
+
+    init() {
+        engine.attach(node)
+        engine.attach(mix)
+        engine.attach(eq)
+        let low = eq.bands[0]
+        low.filterType = .lowShelf; low.frequency = 120; low.bypass = false
+        let mid = eq.bands[1]
+        mid.filterType = .parametric; mid.frequency = 1500; mid.bandwidth = 1.2; mid.bypass = false
+        let high = eq.bands[2]
+        high.filterType = .highShelf; high.frequency = 8000; high.bypass = false
+        applyPreset()
+        engine.connect(node, to: mix, format: nil)
+        engine.connect(mix, to: eq, format: nil)
+        engine.connect(eq, to: engine.mainMixerNode, format: nil)
+        engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            self?.measure(buffer)
+        }
+        NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            try? self.engine.start()
+            if self.isPlaying { self.onRouteRestart?() }
+        }
+    }
+
+    private func applyPreset() {
+        let g = preset.gains
+        eq.bands[0].gain = g.low
+        eq.bands[1].gain = g.mid
+        eq.bands[2].gain = g.high
+        eq.globalGain = g.global
+    }
+
+    private func measure(_ buffer: AVAudioPCMBuffer) {
+        guard let data = buffer.floatChannelData, buffer.frameLength > 0 else { return }
+        let n = Int(buffer.frameLength)
+        var sum: Float = 0
+        let ch = data[0]
+        for i in 0..<n { sum += ch[i] * ch[i] }
+        let rms = (sum / Float(n)).squareRoot()
+        let db = 20 * log10(max(rms, 0.000_01))
+        levelLock.lock(); levelDB = db; levelLock.unlock()
+    }
 
     /// 0...1 loudness right now, for the light show.
     func level() -> Double {
-        guard let p = player, p.isPlaying else { return 0 }
-        p.updateMeters()
-        var db = p.averagePower(forChannel: 0)
-        if p.numberOfChannels > 1 { db = max(db, p.averagePower(forChannel: 1)) }
-        // -50 dB (quiet) ... 0 dB (loud)
+        guard isPlaying else { return 0 }
+        levelLock.lock(); let db = levelDB; levelLock.unlock()
         return Double(min(max((db + 50) / 50, 0), 1))
     }
 
@@ -92,55 +180,92 @@ final class SyncPlayer: NSObject, AVAudioPlayerDelegate {
         try? s.setActive(true)
     }
 
-    var duration: Double { player?.duration ?? 0 }
-    var currentTime: Double { player?.currentTime ?? 0 }
-    var isPlaying: Bool { player?.isPlaying ?? false }
+    var duration: Double {
+        guard let f = file else { return 0 }
+        return Double(f.length) / f.processingFormat.sampleRate
+    }
+
+    var currentTime: Double {
+        guard isPlaying else { return pausedPos }
+        return startPos + max(0, clockNow() - startHost)
+    }
 
     func load(_ url: URL) throws {
         stop()
-        let p = try AVAudioPlayer(contentsOf: url)
-        p.delegate = self
-        p.volume = volume
-        p.pan = pan
-        p.isMeteringEnabled = true
-        p.prepareToPlay()
-        player = p
+        let f = try AVAudioFile(forReading: url)
+        engine.stop()
+        engine.disconnectNodeOutput(node)
+        engine.disconnectNodeOutput(mix)
+        engine.disconnectNodeOutput(eq)
+        let stereo = AVAudioFormat(standardFormatWithSampleRate: f.processingFormat.sampleRate, channels: 2)
+        engine.connect(node, to: mix, format: f.processingFormat)
+        engine.connect(mix, to: eq, format: stereo)
+        engine.connect(eq, to: engine.mainMixerNode, format: stereo)
+        engine.prepare()
+        try engine.start()
+        file = f
+        pausedPos = 0
+        node.volume = volume
+        node.pan = pan
     }
 
-    func unload() { stop(); player = nil }
+    func unload() {
+        stop()
+        file = nil
+    }
 
     /// Play from `position` so the sound leaves the speaker at local clock time `localTime`.
     func play(from position: Double, atLocal localTime: Double) {
-        guard let p = player else { return }
-        p.stop()
+        guard let f = file else { return }
+        if !engine.isRunning { try? engine.start() }
+        generation += 1
+        let gen = generation
+        node.stop()
+
+        let rate = f.processingFormat.sampleRate
         let latency = AVAudioSession.sharedInstance().outputLatency
-        var delay = localTime - clockNow() - latency
+        var start = localTime - latency
         var pos = position
-        let minDelay = 0.05
-        if delay < minDelay {           // running late: skip ahead in the song instead
-            pos += minDelay - delay
-            delay = minDelay
+        let earliest = clockNow() + 0.05
+        if start < earliest {             // running late: skip ahead in the song instead
+            pos += earliest - start
+            start = earliest
         }
-        if pos < 0 {                    // song starts later than this moment
-            delay -= pos
+        if pos < 0 {                      // song starts later than this moment
+            start -= pos
             pos = 0
         }
-        guard pos < p.duration else { return }
-        p.currentTime = pos
-        p.prepareToPlay()
-        p.play(atTime: p.deviceCurrentTime + delay)
+        let startFrame = AVAudioFramePosition(pos * rate)
+        guard startFrame < f.length else { return }
+        let frames = AVAudioFrameCount(f.length - startFrame)
+
+        node.scheduleSegment(f, startingFrame: startFrame, frameCount: frames, at: nil,
+                             completionCallbackType: .dataPlayedBack) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.generation == gen else { return }
+                self.isPlaying = false
+                self.pausedPos = 0
+                self.onFinish?()
+            }
+        }
+        // AVAudioTime host time uses the same mach clock as clockNow().
+        node.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: start)))
+        startPos = pos
+        startHost = start
+        isPlaying = true
     }
 
     func pause(at position: Double) {
-        guard let p = player else { return }
-        p.pause()
-        p.currentTime = min(max(0, position), p.duration)
+        generation += 1
+        node.stop()
+        isPlaying = false
+        pausedPos = min(max(0, position), duration)
     }
 
-    func stop() { player?.stop() }
-
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        DispatchQueue.main.async { self.onFinish?() }
+    func stop() {
+        generation += 1
+        node.stop()
+        isPlaying = false
     }
 }
 
