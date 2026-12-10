@@ -14,6 +14,17 @@ struct RootView: View {
             case .host: HostView()
             case .guest: GuestView()
             }
+            ReactionsOverlay()
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { party.lightShowOn },
+            set: { on in
+                if !on {
+                    if party.role == .host { party.setLightShow(false) } else { party.exitLightShowLocally() }
+                }
+            })
+        ) {
+            LightShowView().environmentObject(party)
         }
         .alert("Heads up", isPresented: Binding(
             get: { party.errorMessage != nil },
@@ -106,12 +117,18 @@ struct HostView: View {
                     }
                 }
 
+                if party.track != nil { QueueCard { picking = true } }
+
+                PartyModeCard()
+
+                SpeakersCard()
+
                 ThisPhoneCard()
             }
             .padding(20)
         }
         .sheet(isPresented: $picking) {
-            SongPicker { url in party.importSong(from: url) }
+            SongPicker { urls in party.importSongs(from: urls) }
                 .ignoresSafeArea()
         }
     }
@@ -242,21 +259,20 @@ struct NowPlayingCard: View {
                                     .background(Theme.accent, in: Circle())
                                     .foregroundStyle(.white)
                             }
-                            Button { party.seek(to: party.position + 10) } label: {
-                                Image(systemName: "goforward.10").font(.title2)
+                            Button { party.skipToNext() } label: {
+                                Image(systemName: "forward.end.fill").font(.title2)
                             }
-                        }
-                        Button(action: onPick) {
-                            Label("Change song", systemImage: "folder").font(.subheadline)
+                            .disabled(party.queue.isEmpty)
                         }
                     }
+                    if party.trackReady { EmojiBar() }
                 } else if controls {
-                    Text("Pick a song from Files to start the party.")
+                    Text("Pick songs from Files to start the party. Pick several to make a queue.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button(action: onPick) {
-                        Label("Choose a song", systemImage: "music.note.list").bigButton(filled: true)
+                        Label("Choose songs", systemImage: "music.note.list").bigButton(filled: true)
                     }
                     Text("MP3, M4A, WAV or AIFF. Apple Music and Spotify songs are protected and can't be shared.")
                         .font(.caption)
@@ -295,6 +311,17 @@ struct ThisPhoneCard: View {
                         Text("\(ms) ms link")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(ms < 30 ? Color.green : Color.orange)
+                    }
+                }
+                if party.role == .guest {
+                    Label("Playing: \(sideName(party.myPan))", systemImage: "hifispeaker")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                if party.torchAvailable {
+                    Toggle(isOn: $party.strobe) {
+                        Label("Flashlight on the beat in light show", systemImage: "flashlight.on.fill")
+                            .font(.subheadline)
                     }
                 }
                 HStack {
@@ -438,14 +465,14 @@ extension View {
 /// Files picker that copies the song into the app. Accepts any file so
 /// nothing is greyed out; unplayable files get an error after picking.
 struct SongPicker: UIViewControllerRepresentable {
-    let onPick: (URL) -> Void
+    let onPick: ([URL]) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let types: [UTType] = [.audio, .mp3, .mpeg4Audio, .wav, .aiff, .item]
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
-        picker.allowsMultipleSelection = false
+        picker.allowsMultipleSelection = true
         picker.delegate = context.coordinator
         return picker
     }
@@ -453,12 +480,12 @@ struct SongPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 
     final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let onPick: (URL) -> Void
-        init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            guard let url = urls.first else { return }
-            onPick(url)
+            guard !urls.isEmpty else { return }
+            onPick(urls)
         }
     }
 }

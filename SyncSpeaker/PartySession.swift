@@ -17,6 +17,21 @@ struct PeerRow: Identifiable {
     var sendProgress: Progress?
     var readyTrackID: String?
     var rttMs: Int?
+    var pan: Double = 0
+}
+
+struct QueuedSong: Identifiable {
+    let id = UUID()
+    let name: String
+    let url: URL
+}
+
+struct Reaction: Identifiable {
+    let id = UUID()
+    let emoji: String
+    let from: String
+    let x: Double
+    let born = Date()
 }
 
 /// Runs a party: one host phone keeps the timeline, guests copy it.
@@ -45,6 +60,14 @@ final class PartySession: NSObject, ObservableObject {
     /// Positive = this phone plays a little earlier.
     @Published var nudgeMs: Double = 0
     @Published var errorMessage: String?
+    /// Host: songs waiting to play after the current one.
+    @Published private(set) var queue: [QueuedSong] = []
+    /// This phone's speaker side: -1 left, 0 both, 1 right.
+    @Published private(set) var myPan: Double = 0
+    @Published private(set) var lightShowOn = false
+    /// Flash this phone's flashlight on the beat during the light show.
+    @Published var strobe = false { didSet { if !strobe { torch.off() } } }
+    @Published private(set) var reactions: [Reaction] = []
 
     private var myPeer = MCPeerID(displayName: "iPhone")
     private var session: MCSession?
@@ -56,6 +79,9 @@ final class PartySession: NSObject, ObservableObject {
     private var uiTimer: Timer?
     private var receivingProgress: Progress?
     private var pingTicks = 0
+    private let torch = Torch()
+    private var autoPlayDeadline: Double?
+    var torchAvailable: Bool { torch.available }
 
     // The shared timeline, in host-clock seconds.
     private var anchorHost: Double = 0
@@ -70,6 +96,11 @@ final class PartySession: NSObject, ObservableObject {
     static var tracksDir: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("tracks", isDirectory: true)
+    }
+
+    static var queueDir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("queue", isDirectory: true)
     }
 
     override init() {
@@ -143,6 +174,15 @@ final class PartySession: NSObject, ObservableObject {
         resetTrackState()
         track = nil
         linkMs = nil
+        queue = []
+        try? FileManager.default.removeItem(at: Self.queueDir)
+        autoPlayDeadline = nil
+        lightShowOn = false
+        strobe = false
+        torch.off()
+        reactions = []
+        myPan = 0
+        audio.pan = 0
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -157,10 +197,67 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Host controls
 
-    func importSong(from url: URL) {
+    /// Host: add picked songs. If nothing is loaded yet, the first one loads right away.
+    func importSongs(from urls: [URL]) {
         guard role == .host else { return }
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let dir = Self.queueDir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
+            let dest = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                try FileManager.default.copyItem(at: url, to: dest)
+                queue.append(QueuedSong(name: url.deletingPathExtension().lastPathComponent, url: dest))
+            } catch {
+                errorMessage = "Couldn't add \(url.lastPathComponent)."
+            }
+        }
+        if track == nil { advance(autoplay: false) }
+    }
+
+    /// Host: play the next song in the queue now.
+    func skipToNext() {
+        guard role == .host, !queue.isEmpty else { return }
+        advance(autoplay: true)
+    }
+
+    func removeFromQueue(_ song: QueuedSong) {
+        queue.removeAll { $0.id == song.id }
+        try? FileManager.default.removeItem(at: song.url)
+    }
+
+    func shuffleQueue() { queue.shuffle() }
+
+    private func advance(autoplay: Bool) {
+        while !queue.isEmpty {
+            let next = queue.removeFirst()
+            let ok = loadTrack(from: next.url, name: next.name)
+            try? FileManager.default.removeItem(at: next.url)
+            if ok {
+                if autoplay {
+                    // Wait for every phone to have the song (max 12 s), then play.
+                    autoPlayDeadline = clockNow() + 12
+                    checkAutoPlay()
+                }
+                return
+            }
+        }
+    }
+
+    private func checkAutoPlay() {
+        guard role == .host, let deadline = autoPlayDeadline, let t = track else { return }
+        let allReady = peers.allSatisfy { $0.readyTrackID == t.id }
+        if allReady || clockNow() > deadline {
+            autoPlayDeadline = nil
+            play()
+        }
+    }
+
+    @discardableResult
+    private func loadTrack(from url: URL, name: String) -> Bool {
+        autoPlayDeadline = nil
         let id = UUID().uuidString
         let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
         let file = "\(id).\(ext)"
@@ -173,18 +270,91 @@ final class PartySession: NSObject, ObservableObject {
             try FileManager.default.copyItem(at: url, to: dest)
             try audio.load(dest)
         } catch {
-            errorMessage = "Couldn't open that song. Try an MP3, M4A or WAV file."
+            errorMessage = "Couldn't play \(name). Try an MP3, M4A or WAV file."
             track = nil
             resetTrackState()
             broadcast(.stop)
-            return
+            return false
         }
         resetTrackState()
-        track = TrackInfo(id: id, name: url.deletingPathExtension().lastPathComponent, fileName: file)
+        track = TrackInfo(id: id, name: name, fileName: file)
         trackReady = true
         duration = audio.duration
         for i in peers.indices { peers[i].readyTrackID = nil }
         for p in peers.map(\.peer) { sendTrack(to: p) }
+        return true
+    }
+
+    // MARK: - Stereo split
+
+    /// Host: set which side a guest plays.
+    func setPan(_ pan: Double, for peer: MCPeerID) {
+        guard role == .host, let i = peers.firstIndex(where: { $0.peer == peer }) else { return }
+        peers[i].pan = pan
+        send(.channel(pan: pan), to: [peer])
+    }
+
+    /// Host: set which side this phone plays.
+    func setMyPan(_ pan: Double) {
+        myPan = pan
+        audio.pan = Float(pan)
+    }
+
+    /// Host: alternate left / right across every phone for a stereo spread.
+    func autoStereo() {
+        guard role == .host else { return }
+        setMyPan(-1)
+        for (i, p) in peers.enumerated() { setPan(i % 2 == 0 ? 1 : -1, for: p.peer) }
+    }
+
+    func allBothChannels() {
+        guard role == .host else { return }
+        setMyPan(0)
+        for p in peers { setPan(0, for: p.peer) }
+    }
+
+    // MARK: - Light show
+
+    func setLightShow(_ on: Bool) {
+        guard role == .host else { return }
+        lightShowOn = on
+        if !on { torch.off() }
+        broadcast(.lightShow(on: on))
+    }
+
+    /// Guests can leave the light show on their own phone.
+    func exitLightShowLocally() {
+        lightShowOn = false
+        torch.off()
+    }
+
+    /// Loudness 0...1 of this phone's audio right now.
+    func level() -> Double { audio.level() }
+
+    /// Position on the shared timeline; the same on every phone, so colors match.
+    func livePosition() -> Double { timelinePosition() }
+
+    func beat() { if strobe && lightShowOn { torch.flash() } }
+
+    // MARK: - Reactions
+
+    func sendReaction(_ emoji: String) {
+        let me = myPeer.displayName
+        addReaction(emoji, from: me)
+        if role == .host {
+            broadcast(.react(emoji: emoji, from: me))
+        } else if let host = connectedHost {
+            send(.react(emoji: emoji, from: me), to: [host])
+        }
+    }
+
+    private func addReaction(_ emoji: String, from: String) {
+        let r = Reaction(emoji: emoji, from: from, x: Double.random(in: 0.12...0.88))
+        reactions.append(r)
+        if reactions.count > 30 { reactions.removeFirst(reactions.count - 30) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.reactions.removeAll { $0.id == r.id }
+        }
     }
 
     private func sendTrack(to peer: MCPeerID) {
@@ -283,6 +453,7 @@ final class PartySession: NSObject, ObservableObject {
         pausedPos = 0
         anchorPos = 0
         position = 0
+        if role == .host, !queue.isEmpty { advance(autoplay: true) }
     }
 
     // MARK: - Timers
@@ -298,6 +469,7 @@ final class PartySession: NSObject, ObservableObject {
         if isPlaying { position = timelinePosition() }
         if let p = receivingProgress { receiveProgress = p.fractionCompleted }
         if role == .host, peers.contains(where: { $0.sendProgress != nil }) { objectWillChange.send() }
+        checkAutoPlay()
     }
 
     private func startPinging() {
@@ -343,12 +515,30 @@ final class PartySession: NSObject, ObservableObject {
             peers[i].readyTrackID = id
             peers[i].sendProgress = nil
             guard track?.id == id else { return }
+            if autoPlayDeadline != nil { checkAutoPlay(); return }
             // Late joiner: hand over the live timeline; it skips ahead to catch up.
             if isPlaying {
                 send(.play(id: id, at: anchorHost, position: anchorPos), to: [peer])
             } else {
                 send(.pause(id: id, position: pausedPos), to: [peer])
             }
+
+        case (.host, .react(let emoji, let from)):
+            addReaction(emoji, from: from)
+            if let s = session {
+                send(.react(emoji: emoji, from: from), to: s.connectedPeers.filter { $0 != peer })
+            }
+
+        case (.guest, .react(let emoji, let from)):
+            addReaction(emoji, from: from)
+
+        case (.guest, .channel(let pan)):
+            myPan = pan
+            audio.pan = Float(pan)
+
+        case (.guest, .lightShow(let on)):
+            lightShowOn = on
+            if !on { torch.off() }
 
         case (.host, .report(let ms)):
             if let i = peers.firstIndex(where: { $0.peer == peer }) { peers[i].rttMs = ms }
@@ -431,6 +621,7 @@ extension PartySession: MCSessionDelegate {
                         self.peers.append(PeerRow(peer: peerID))
                     }
                     self.sendTrack(to: peerID)
+                    if self.lightShowOn { self.send(.lightShow(on: true), to: [peerID]) }
                 } else if self.role == .guest {
                     self.connectedHost = peerID
                     self.connectingTo = nil

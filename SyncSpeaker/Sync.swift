@@ -16,6 +16,12 @@ enum Wire: Codable {
     case pause(id: String, position: Double)
     case stop
     case report(rttMs: Int)
+    /// Host tells a phone which speaker it is: -1 left, 0 both, 1 right.
+    case channel(pan: Double)
+    /// Emoji reaction; guests send to host, host relays to everyone.
+    case react(emoji: String, from: String)
+    /// Host turns the light show on or off on every phone.
+    case lightShow(on: Bool)
 
     func encoded() -> Data? { try? JSONEncoder().encode(self) }
     static func decode(_ data: Data) -> Wire? { try? JSONDecoder().decode(Wire.self, from: data) }
@@ -56,6 +62,17 @@ final class SyncPlayer: NSObject, AVAudioPlayerDelegate {
     private(set) var player: AVAudioPlayer?
     var onFinish: (() -> Void)?
     var volume: Float = 1 { didSet { player?.volume = volume } }
+    var pan: Float = 0 { didSet { player?.pan = pan } }
+
+    /// 0...1 loudness right now, for the light show.
+    func level() -> Double {
+        guard let p = player, p.isPlaying else { return 0 }
+        p.updateMeters()
+        var db = p.averagePower(forChannel: 0)
+        if p.numberOfChannels > 1 { db = max(db, p.averagePower(forChannel: 1)) }
+        // -50 dB (quiet) ... 0 dB (loud)
+        return Double(min(max((db + 50) / 50, 0), 1))
+    }
 
     static func configureSession() {
         let s = AVAudioSession.sharedInstance()
@@ -72,6 +89,8 @@ final class SyncPlayer: NSObject, AVAudioPlayerDelegate {
         let p = try AVAudioPlayer(contentsOf: url)
         p.delegate = self
         p.volume = volume
+        p.pan = pan
+        p.isMeteringEnabled = true
         p.prepareToPlay()
         player = p
     }
@@ -110,5 +129,31 @@ final class SyncPlayer: NSObject, AVAudioPlayerDelegate {
 
     func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         DispatchQueue.main.async { self.onFinish?() }
+    }
+}
+
+/// Flashes the camera flash on beats during the light show.
+final class Torch {
+    private let device = AVCaptureDevice.default(for: .video)
+    private var lastFlash: Double = 0
+    private var isOn = false
+
+    var available: Bool { device?.hasTorch ?? false }
+
+    func flash() {
+        let now = clockNow()
+        guard now - lastFlash > 0.12 else { return }   // at most ~8 flashes a second
+        lastFlash = now
+        set(true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in self?.set(false) }
+    }
+
+    func off() { if isOn { set(false) } }
+
+    private func set(_ on: Bool) {
+        guard let d = device, d.hasTorch, (try? d.lockForConfiguration()) != nil else { return }
+        if on { try? d.setTorchModeOn(level: 1.0) } else { d.torchMode = .off }
+        d.unlockForConfiguration()
+        isOn = on
     }
 }
