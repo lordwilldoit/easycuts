@@ -22,6 +22,18 @@ enum Wire: Codable {
     case react(emoji: String, from: String)
     /// Host turns the light show on or off on every phone.
     case lightShow(on: Bool)
+    /// Guest is sending the host a song file for the queue.
+    case request(name: String, file: String, from: String)
+    case voteSkip(id: String)
+    case votes(count: Int, needed: Int)
+    /// 3-2-1 countdown; the drop lands at host clock time `at`.
+    case countdown(at: Double)
+    /// Huge text flashed on every screen.
+    case banner(text: String, from: String)
+    case theme(index: Int, wave: Bool)
+    /// This phone's place in the room, for the wave light effect.
+    case seat(index: Int, total: Int)
+    case masterVolume(Double)
 
     func encoded() -> Data? { try? JSONEncoder().encode(self) }
     static func decode(_ data: Data) -> Wire? { try? JSONDecoder().decode(Wire.self, from: data) }

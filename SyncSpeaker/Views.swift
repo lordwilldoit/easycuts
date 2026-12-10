@@ -15,6 +15,14 @@ struct RootView: View {
             case .guest: GuestView()
             }
             ReactionsOverlay()
+            BannerOverlay()
+            CountdownOverlay()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .deviceDidShake)) { _ in
+            // Shake the phone to throw a random reaction.
+            if party.role != .none, party.track != nil {
+                party.sendReaction(["🔥", "🙌", "🎉", "🕺", "💥", "🤘"].randomElement()!)
+            }
         }
         .fullScreenCover(isPresented: Binding(
             get: { party.lightShowOn },
@@ -123,6 +131,8 @@ struct HostView: View {
 
                 SpeakersCard()
 
+                EveryoneCard()
+
                 ThisPhoneCard()
             }
             .padding(20)
@@ -157,6 +167,7 @@ struct GuestView: View {
                 if let host = party.connectedHost {
                     TopBar(title: "Joined", subtitle: "Connected to \(host.displayName)")
                     NowPlayingCard(controls: false, onPick: {})
+                    GuestActionsCard()
                     ThisPhoneCard()
                 } else {
                     TopBar(title: "Join a party", subtitle: "Looking for nearby hosts…")
@@ -264,6 +275,11 @@ struct NowPlayingCard: View {
                             }
                             .disabled(party.queue.isEmpty)
                         }
+                        Button { party.drop() } label: {
+                            Label("Countdown drop", systemImage: "timer")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .disabled(!party.trackReady)
                     }
                     if party.trackReady { EmojiBar() }
                 } else if controls {
@@ -316,6 +332,15 @@ struct ThisPhoneCard: View {
                 if party.role == .guest {
                     Label("Playing: \(sideName(party.myPan))", systemImage: "hifispeaker")
                         .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                Toggle(isOn: $party.vibrateOnBeat) {
+                    Label("Vibrate on the beat in light show", systemImage: "waveform.path")
+                        .font(.subheadline)
+                }
+                if party.role == .guest && party.masterVolume < 0.999 {
+                    Text("Host set everyone's volume to \(Int(party.masterVolume * 100))%")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 if party.torchAvailable {

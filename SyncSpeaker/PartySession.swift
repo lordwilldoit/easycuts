@@ -1,6 +1,7 @@
 import Foundation
 import MultipeerConnectivity
 import UIKit
+import MediaPlayer
 
 enum Role { case none, host, guest }
 
@@ -24,6 +25,13 @@ struct QueuedSong: Identifiable {
     let id = UUID()
     let name: String
     let url: URL
+    var by: String? = nil
+}
+
+struct Banner: Equatable {
+    let id = UUID()
+    let text: String
+    let from: String
 }
 
 struct Reaction: Identifiable {
@@ -56,7 +64,21 @@ final class PartySession: NSObject, ObservableObject {
     @Published private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var linkMs: Int?
-    @Published var volume: Double = 1 { didSet { audio.volume = Float(volume) } }
+    @Published var volume: Double = 1 { didSet { applyVolume() } }
+    /// Host-controlled volume for every phone (0...1), multiplied with each phone's own.
+    @Published private(set) var masterVolume: Double = 1
+    @Published private(set) var skipVotes = 0
+    @Published private(set) var skipNeeded = 2
+    @Published private(set) var iVotedSkip = false
+    /// Host-clock time the countdown lands, while one is showing.
+    @Published private(set) var countdownAt: Double?
+    @Published private(set) var banner: Banner?
+    @Published private(set) var lightTheme = 0
+    @Published private(set) var waveOn = true
+    @Published private(set) var seatIndex = 0
+    @Published private(set) var seatTotal = 1
+    @Published var vibrateOnBeat = false
+    @Published private(set) var requestStatus: String?
     /// Positive = this phone plays a little earlier.
     @Published var nudgeMs: Double = 0
     @Published var errorMessage: String?
@@ -81,6 +103,10 @@ final class PartySession: NSObject, ObservableObject {
     private var pingTicks = 0
     private let torch = Torch()
     private var autoPlayDeadline: Double?
+    private var skipVoters = Set<MCPeerID>()
+    private var pendingRequests: [String: (name: String, from: String)] = [:]
+    private var remoteTargets: [Any] = []
+    private let haptic = UIImpactFeedbackGenerator(style: .heavy)
     var torchAvailable: Bool { torch.available }
 
     // The shared timeline, in host-clock seconds.
@@ -135,6 +161,7 @@ final class PartySession: NSObject, ObservableObject {
         adv.startAdvertisingPeer()
         advertiser = adv
         role = .host
+        setupRemoteControls()
         startUITimer()
         UIApplication.shared.isIdleTimerDisabled = true
     }
@@ -183,6 +210,16 @@ final class PartySession: NSObject, ObservableObject {
         reactions = []
         myPan = 0
         audio.pan = 0
+        masterVolume = 1
+        applyVolume()
+        skipVoters = []; skipVotes = 0; iVotedSkip = false
+        countdownAt = nil
+        banner = nil
+        lightTheme = 0; waveOn = true
+        seatIndex = 0; seatTotal = 1
+        pendingRequests = [:]
+        requestStatus = nil
+        teardownRemoteControls()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
@@ -210,6 +247,7 @@ final class PartySession: NSObject, ObservableObject {
             do {
                 try FileManager.default.copyItem(at: url, to: dest)
                 queue.append(QueuedSong(name: url.deletingPathExtension().lastPathComponent, url: dest))
+                updateRemoteAvailability()
             } catch {
                 errorMessage = "Couldn't add \(url.lastPathComponent)."
             }
@@ -226,6 +264,7 @@ final class PartySession: NSObject, ObservableObject {
     func removeFromQueue(_ song: QueuedSong) {
         queue.removeAll { $0.id == song.id }
         try? FileManager.default.removeItem(at: song.url)
+        updateRemoteAvailability()
     }
 
     func shuffleQueue() { queue.shuffle() }
@@ -282,7 +321,182 @@ final class PartySession: NSObject, ObservableObject {
         duration = audio.duration
         for i in peers.indices { peers[i].readyTrackID = nil }
         for p in peers.map(\.peer) { sendTrack(to: p) }
+        skipVoters = []
+        broadcastVotes()
+        updateRemoteAvailability()
+        updateNowPlaying()
         return true
+    }
+
+    // MARK: - Everyone-volume
+
+    private func applyVolume() { audio.volume = Float(volume * masterVolume) }
+
+    /// Host: turn every phone up or down together.
+    func setMasterVolume(_ v: Double, broadcastNow: Bool) {
+        masterVolume = min(max(v, 0), 1)
+        applyVolume()
+        if broadcastNow, role == .host { broadcast(.masterVolume(masterVolume)) }
+    }
+
+    // MARK: - Vote to skip
+
+    /// Guests: vote to skip the current song. Host skips once most phones agree.
+    func voteSkip() {
+        guard role == .guest, let t = track, let host = connectedHost, !iVotedSkip else { return }
+        iVotedSkip = true
+        send(.voteSkip(id: t.id), to: [host])
+    }
+
+    private func broadcastVotes() {
+        guard role == .host else { return }
+        skipNeeded = (peers.count + 1) / 2 + 1
+        skipVotes = skipVoters.count
+        broadcast(.votes(count: skipVotes, needed: skipNeeded))
+    }
+
+    // MARK: - Countdown drop
+
+    /// Host: 3-2-1 on every screen, then the song starts together.
+    func drop() {
+        guard role == .host, let t = track else { return }
+        let at = clockNow() + 3.6
+        let pos = isPlaying ? 0 : pausedPos
+        countdownAt = at
+        broadcast(.countdown(at: at))
+        startTimeline(id: t.id, at: at, position: pos)
+        broadcast(.play(id: t.id, at: at, position: pos))
+    }
+
+    /// Seconds until the countdown lands (negative once it has).
+    func countdownRemaining() -> Double? {
+        guard let at = countdownAt else { return nil }
+        return at - hostNow
+    }
+
+    // MARK: - Screen messages
+
+    func sendBanner(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard role == .host, !t.isEmpty else { return }
+        let me = myPeer.displayName
+        showBanner(String(t.prefix(60)), from: me)
+        broadcast(.banner(text: String(t.prefix(60)), from: me))
+    }
+
+    private func showBanner(_ text: String, from: String) {
+        let b = Banner(text: text, from: from)
+        banner = b
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            if self?.banner == b { self?.banner = nil }
+        }
+    }
+
+    // MARK: - Light themes and seats
+
+    static let themeNames = ["Rainbow", "Neon", "Fire", "Ocean", "Forest"]
+
+    func setTheme(_ index: Int, wave: Bool) {
+        guard role == .host else { return }
+        lightTheme = index
+        waveOn = wave
+        broadcast(.theme(index: index, wave: wave))
+    }
+
+    private func sendSeats() {
+        guard role == .host else { return }
+        let total = peers.count + 1
+        seatIndex = 0
+        seatTotal = total
+        for (i, p) in peers.enumerated() { send(.seat(index: i + 1, total: total), to: [p.peer]) }
+    }
+
+    // MARK: - Song requests
+
+    /// Guests: send songs from this phone to the host's queue.
+    func requestSongs(_ urls: [URL]) {
+        guard role == .guest, let s = session, let host = connectedHost else { return }
+        let me = myPeer.displayName
+        var sent = 0
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
+            let file = "req-\(UUID().uuidString).\(ext)"
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(file)
+            guard (try? FileManager.default.copyItem(at: url, to: tmp)) != nil else { continue }
+            let name = url.deletingPathExtension().lastPathComponent
+            send(.request(name: name, file: file, from: me), to: [host])
+            sent += 1
+            _ = s.sendResource(at: tmp, withName: file, toPeer: host) { [weak self] err in
+                try? FileManager.default.removeItem(at: tmp)
+                DispatchQueue.main.async {
+                    self?.requestStatus = err == nil ? "Sent “\(name)” to the host’s queue ✓" : "Couldn't send “\(name)”."
+                }
+            }
+        }
+        requestStatus = sent > 0 ? "Sending \(sent) song\(sent == 1 ? "" : "s") to the host…" : "Couldn't read that file."
+    }
+
+    private func receivedRequest(file: String, at url: URL?) {
+        guard role == .host else { return }
+        let info = pendingRequests.removeValue(forKey: file)
+        guard let url else { return }
+        let name = info?.name ?? "Requested song"
+        queue.append(QueuedSong(name: name, url: url, by: info?.from))
+        updateRemoteAvailability()
+        if let from = info?.from { showBanner("\(from) added a song", from: name) }
+        if track == nil { advance(autoplay: false) }
+    }
+
+    // MARK: - Lock screen and Control Center (host)
+
+    private func setupRemoteControls() {
+        let c = MPRemoteCommandCenter.shared()
+        remoteTargets.append(c.playCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { if self?.isPlaying == false { self?.play() } }
+            return .success
+        })
+        remoteTargets.append(c.pauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { if self?.isPlaying == true { self?.pause() } }
+            return .success
+        })
+        remoteTargets.append(c.togglePlayPauseCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { self?.togglePlay() }
+            return .success
+        })
+        remoteTargets.append(c.nextTrackCommand.addTarget { [weak self] _ in
+            DispatchQueue.main.async { self?.skipToNext() }
+            return .success
+        })
+        updateRemoteAvailability()
+    }
+
+    private func teardownRemoteControls() {
+        let c = MPRemoteCommandCenter.shared()
+        for t in remoteTargets {
+            c.playCommand.removeTarget(t)
+            c.pauseCommand.removeTarget(t)
+            c.togglePlayPauseCommand.removeTarget(t)
+            c.nextTrackCommand.removeTarget(t)
+        }
+        remoteTargets = []
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    private func updateRemoteAvailability() {
+        MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = role == .host && !queue.isEmpty
+    }
+
+    private func updateNowPlaying() {
+        guard role == .host, let t = track else { return }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = [
+            MPMediaItemPropertyTitle: t.name,
+            MPMediaItemPropertyArtist: "SyncSpeaker party · \(peers.count + 1) phones",
+            MPMediaItemPropertyPlaybackDuration: duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: timelinePosition(),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0
+        ]
     }
 
     // MARK: - Stereo split
@@ -320,6 +534,7 @@ final class PartySession: NSObject, ObservableObject {
         lightShowOn = on
         if !on { torch.off() }
         broadcast(.lightShow(on: on))
+        if on { broadcast(.theme(index: lightTheme, wave: waveOn)); sendSeats() }
     }
 
     /// Guests can leave the light show on their own phone.
@@ -334,7 +549,13 @@ final class PartySession: NSObject, ObservableObject {
     /// Position on the shared timeline; the same on every phone, so colors match.
     func livePosition() -> Double { timelinePosition() }
 
-    func beat() { if strobe && lightShowOn { torch.flash() } }
+    func beat() {
+        guard lightShowOn else { return }
+        if strobe { torch.flash() }
+        if vibrateOnBeat { haptic.impactOccurred() }
+    }
+
+    func hostClockNow() -> Double { hostNow }
 
     // MARK: - Reactions
 
@@ -421,6 +642,7 @@ final class PartySession: NSObject, ObservableObject {
         }
         pendingPlay = nil
         scheduleLocal()
+        updateNowPlaying()
     }
 
     /// (Re)start this phone's audio on the shared timeline with the latest clock estimate.
@@ -439,6 +661,7 @@ final class PartySession: NSObject, ObservableObject {
         anchorPos = pos
         position = pos
         audio.pause(at: pos)
+        updateNowPlaying()
     }
 
     private func timelinePosition() -> Double {
@@ -453,6 +676,7 @@ final class PartySession: NSObject, ObservableObject {
         pausedPos = 0
         anchorPos = 0
         position = 0
+        updateNowPlaying()
         if role == .host, !queue.isEmpty { advance(autoplay: true) }
     }
 
@@ -523,6 +747,39 @@ final class PartySession: NSObject, ObservableObject {
                 send(.pause(id: id, position: pausedPos), to: [peer])
             }
 
+        case (.host, .voteSkip(let id)):
+            guard track?.id == id else { return }
+            skipVoters.insert(peer)
+            broadcastVotes()
+            if skipVotes >= skipNeeded, !queue.isEmpty {
+                showBanner("Skipped by vote", from: "")
+                skipToNext()
+            }
+
+        case (.host, .request(let name, let file, let from)):
+            pendingRequests[file] = (name, from)
+
+        case (.guest, .votes(let count, let needed)):
+            skipVotes = count
+            skipNeeded = needed
+
+        case (.guest, .countdown(let at)):
+            countdownAt = at
+
+        case (.guest, .banner(let text, let from)):
+            showBanner(text, from: from)
+
+        case (.guest, .theme(let index, let wave)):
+            lightTheme = index
+            waveOn = wave
+
+        case (.guest, .seat(let index, let total)):
+            seatIndex = index
+            seatTotal = total
+
+        case (.guest, .masterVolume(let v)):
+            setMasterVolume(v, broadcastNow: false)
+
         case (.host, .react(let emoji, let from)):
             addReaction(emoji, from: from)
             if let s = session {
@@ -544,6 +801,8 @@ final class PartySession: NSObject, ObservableObject {
             if let i = peers.firstIndex(where: { $0.peer == peer }) { peers[i].rttMs = ms }
 
         case (.guest, .track(let id, let name, let file)):
+            iVotedSkip = false
+            skipVotes = 0
             audio.unload()
             resetTrackState()
             track = TrackInfo(id: id, name: name, fileName: file)
@@ -622,6 +881,10 @@ extension PartySession: MCSessionDelegate {
                     }
                     self.sendTrack(to: peerID)
                     if self.lightShowOn { self.send(.lightShow(on: true), to: [peerID]) }
+                    self.send(.theme(index: self.lightTheme, wave: self.waveOn), to: [peerID])
+                    if self.masterVolume < 1 { self.send(.masterVolume(self.masterVolume), to: [peerID]) }
+                    self.sendSeats()
+                    self.broadcastVotes()
                 } else if self.role == .guest {
                     self.connectedHost = peerID
                     self.connectingTo = nil
@@ -631,6 +894,9 @@ extension PartySession: MCSessionDelegate {
             case .notConnected:
                 if self.role == .host {
                     self.peers.removeAll { $0.peer == peerID }
+                    self.skipVoters.remove(peerID)
+                    self.sendSeats()
+                    self.broadcastVotes()
                 } else if self.role == .guest,
                           peerID == self.connectedHost || peerID == self.connectingTo {
                     self.hostLost(wasConnected: peerID == self.connectedHost)
@@ -665,6 +931,7 @@ extension PartySession: MCSessionDelegate {
     func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
 
     func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {
+        if resourceName.hasPrefix("req-") { return }
         DispatchQueue.main.async { [weak self] in
             self?.receivingProgress = progress
             self?.receiveProgress = 0
@@ -673,6 +940,17 @@ extension PartySession: MCSessionDelegate {
 
     func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {
         // The temp file is deleted when this returns, so move it now.
+        if resourceName.hasPrefix("req-") {
+            var dest: URL?
+            if error == nil, let localURL {
+                let dir = Self.queueDir
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let d = dir.appendingPathComponent(resourceName)
+                if (try? FileManager.default.moveItem(at: localURL, to: d)) != nil { dest = d }
+            }
+            DispatchQueue.main.async { [weak self] in self?.receivedRequest(file: resourceName, at: dest) }
+            return
+        }
         var dest: URL?
         if error == nil, let localURL {
             let dir = Self.tracksDir

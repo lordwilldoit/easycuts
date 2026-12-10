@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Combine
 import MultipeerConnectivity
 
@@ -35,7 +36,12 @@ struct QueueCard: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .frame(width: 18)
-                        Text(song.name).lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(song.name).lineLimit(1)
+                            if let by = song.by {
+                                Text("Requested by \(by)").font(.caption2).foregroundStyle(.secondary)
+                            }
+                        }
                         Spacer()
                         Button { party.removeFromQueue(song) } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -63,6 +69,21 @@ struct PartyModeCard: View {
                 Text("Every screen glows the same color in time with the music. Lay the phones around the room and turn the lights off.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                Picker("Colors", selection: Binding(
+                    get: { party.lightTheme },
+                    set: { party.setTheme($0, wave: party.waveOn) })
+                ) {
+                    ForEach(PartySession.themeNames.indices, id: \.self) { i in
+                        Text(PartySession.themeNames[i]).tag(i)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Toggle(isOn: Binding(
+                    get: { party.waveOn },
+                    set: { party.setTheme(party.lightTheme, wave: $0) })
+                ) {
+                    Text("Wave across phones").font(.subheadline)
+                }
                 Button { party.setLightShow(true) } label: {
                     Label("Start light show on all phones", systemImage: "sparkles")
                         .bigButton(filled: true)
@@ -82,7 +103,7 @@ struct LightShowView: View {
 
     var body: some View {
         ZStack {
-            Color(hue: hue, saturation: 0.85, brightness: 0.25 + 0.75 * level)
+            themeColor(theme: party.lightTheme, t: hue, level: level)
                 .ignoresSafeArea()
             Color.white.opacity(flash * 0.7).ignoresSafeArea()
 
@@ -122,6 +143,8 @@ struct LightShowView: View {
             .padding(24)
 
             ReactionsOverlay()
+            BannerOverlay()
+            CountdownOverlay()
         }
         .statusBarHidden()
         .onAppear { UIScreen.main.brightness = 1 }
@@ -131,7 +154,9 @@ struct LightShowView: View {
     private func step() {
         let l = party.level()
         // Same position on every phone, so every screen shows the same color.
-        hue = (party.livePosition() / 8).truncatingRemainder(dividingBy: 1)
+        // Wave: each phone runs a little behind the one before it.
+        let seatShift = party.waveOn ? Double(party.seatIndex) / Double(max(party.seatTotal, 1)) * 0.5 : 0
+        hue = (party.livePosition() / 8 + 1 - seatShift).truncatingRemainder(dividingBy: 1)
         if l > 0.55, l > average * 1.12, l > level {
             flash = 1
             party.beat()
@@ -236,5 +261,191 @@ struct ReactionsOverlay: View {
         }
         .allowsHitTesting(false)
         .ignoresSafeArea()
+    }
+}
+
+// MARK: - Light themes
+
+/// `t` is 0...1 around the color cycle; `level` is loudness 0...1.
+func themeColor(theme: Int, t: Double, level: Double) -> Color {
+    let b = 0.25 + 0.75 * level
+    func band(_ lo: Double, _ hi: Double) -> Double {
+        // Smoothly sweep lo → hi → lo.
+        let x = 0.5 - 0.5 * cos(t * 2 * .pi)
+        return lo + (hi - lo) * x
+    }
+    switch theme {
+    case 1: // Neon: hard cuts between pink, cyan, lime
+        let hues = [0.88, 0.52, 0.25]
+        return Color(hue: hues[Int(t * 3) % 3], saturation: 1, brightness: b)
+    case 2: return Color(hue: band(0.0, 0.11), saturation: 0.95, brightness: b)   // Fire
+    case 3: return Color(hue: band(0.48, 0.66), saturation: 0.85, brightness: b)  // Ocean
+    case 4: return Color(hue: band(0.22, 0.42), saturation: 0.8, brightness: b)   // Forest
+    default: return Color(hue: t, saturation: 0.85, brightness: b)               // Rainbow
+    }
+}
+
+// MARK: - Host: everyone controls
+
+struct EveryoneCard: View {
+    @EnvironmentObject var party: PartySession
+    @State private var message = ""
+    @State private var master: Double = 1
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Everyone").font(.headline)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("All phones volume").font(.subheadline)
+                        Spacer()
+                        Text("\(Int(master * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Slider(value: $master, in: 0...1, onEditingChanged: { editing in
+                        if !editing { party.setMasterVolume(master, broadcastNow: true) }
+                    })
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Flash a message on every screen").font(.subheadline)
+                    HStack {
+                        TextField("HAPPY BIRTHDAY", text: $message)
+                            .textFieldStyle(.plain)
+                            .padding(10)
+                            .background(Theme.card, in: RoundedRectangle(cornerRadius: 10))
+                            .submitLabel(.send)
+                            .onSubmit(send)
+                        Button(action: send) {
+                            Image(systemName: "paperplane.fill")
+                                .padding(10)
+                                .background(Theme.accent, in: Circle())
+                                .foregroundStyle(.white)
+                        }
+                        .disabled(message.trimmingCharacters(in: .whitespaces).isEmpty)
+                    }
+                }
+                if !party.peers.isEmpty {
+                    Text("Skip votes: \(party.skipVotes) of \(party.skipNeeded) needed")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { master = party.masterVolume }
+    }
+
+    private func send() {
+        party.sendBanner(message)
+        message = ""
+    }
+}
+
+// MARK: - Guest actions
+
+struct GuestActionsCard: View {
+    @EnvironmentObject var party: PartySession
+    @State private var picking = false
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                Button { picking = true } label: {
+                    Label("Request a song", systemImage: "music.note.list")
+                        .bigButton(filled: false)
+                }
+                if let s = party.requestStatus {
+                    Text(s).font(.caption).foregroundStyle(.secondary)
+                }
+                if party.trackReady {
+                    Button { party.voteSkip() } label: {
+                        HStack {
+                            Image(systemName: party.iVotedSkip ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                            Text(party.iVotedSkip ? "You voted to skip" : "Vote to skip")
+                            Spacer()
+                            Text("\(party.skipVotes)/\(party.skipNeeded)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .disabled(party.iVotedSkip)
+                }
+                Text("Shake your phone to throw a reaction.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $picking) {
+            SongPicker { urls in party.requestSongs(urls) }
+                .ignoresSafeArea()
+        }
+    }
+}
+
+// MARK: - Overlays
+
+struct BannerOverlay: View {
+    @EnvironmentObject var party: PartySession
+
+    var body: some View {
+        if let b = party.banner {
+            VStack(spacing: 6) {
+                Text(b.text)
+                    .font(.system(size: 54, weight: .black, design: .rounded))
+                    .minimumScaleFactor(0.3)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white)
+                    .shadow(color: Theme.pink, radius: 18)
+                if !b.from.isEmpty {
+                    Text(b.from).font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.black.opacity(0.55))
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .transition(.opacity)
+            .id(b.id)
+        }
+    }
+}
+
+struct CountdownOverlay: View {
+    @EnvironmentObject var party: PartySession
+
+    var body: some View {
+        if party.countdownAt != nil {
+            TimelineView(.animation) { _ in
+                let left = party.countdownRemaining() ?? -10
+                if left > -1.2 {
+                    let n = Int(ceil(left))
+                    Text(n > 0 ? "\(min(n, 3))" : "DROP!")
+                        .font(.system(size: n > 0 ? 160 : 96, weight: .black, design: .rounded))
+                        .foregroundStyle(Theme.accent)
+                        .shadow(color: Theme.pink.opacity(0.8), radius: 24)
+                        .scaleEffect(1 + 0.25 * (1 - (left - floor(left))))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black.opacity(0.6))
+                        .ignoresSafeArea()
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+// MARK: - Shake detection
+
+extension Notification.Name {
+    static let deviceDidShake = Notification.Name("deviceDidShake")
+}
+
+extension UIWindow {
+    open override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        if motion == .motionShake {
+            NotificationCenter.default.post(name: .deviceDidShake, object: nil)
+        }
+        super.motionEnded(motion, with: event)
     }
 }
