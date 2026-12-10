@@ -136,7 +136,7 @@ final class PartySession: NSObject, ObservableObject {
     @Published var nudgeMs: Double = 0
     @Published var errorMessage: String?
     /// Host: songs waiting to play after the current one.
-    @Published private(set) var queue: [QueuedSong] = []
+    @Published var queue: [QueuedSong] = []
     /// This phone's speaker side: -1 left, 0 both, 1 right.
     @Published private(set) var myPan: Double = 0
     @Published private(set) var lightShowOn = false

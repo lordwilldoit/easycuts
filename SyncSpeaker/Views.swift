@@ -17,6 +17,8 @@ struct RootView: View {
             ReactionsOverlay()
             BannerOverlay()
             CountdownOverlay()
+            GameOverlays()
+            CalibrationToast()
         }
         .onReceive(NotificationCenter.default.publisher(for: .deviceDidShake)) { _ in
             // Shake the phone to throw a random reaction.
@@ -136,7 +138,11 @@ struct HostView: View {
 
                 SpeakersCard()
 
+                FunCard()
+
                 EveryoneCard()
+
+                ExtrasCard()
 
                 ThisPhoneCard()
             }
@@ -236,6 +242,9 @@ struct NowPlayingCard: View {
                         .aspectRatio(16 / 9, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                         .allowsHitTesting(false)
+                } else if party.track != nil && party.trackReady {
+                    SpectrumView(height: 80)
+                        .padding(.top, 8)
                 } else {
                     SpeakerPulse(active: party.isPlaying, size: 110)
                         .padding(.top, 4)

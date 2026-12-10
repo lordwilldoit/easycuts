@@ -156,9 +156,19 @@ struct LightShowView: View {
             }
             .padding(24)
 
+            VStack {
+                Spacer()
+                SpectrumView(height: 120)
+                    .opacity(0.5)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 4)
+            }
+            .allowsHitTesting(false)
+            .ignoresSafeArea()
             ReactionsOverlay()
             BannerOverlay()
             CountdownOverlay()
+            GameOverlays()
         }
         .statusBarHidden()
         .onAppear { UIScreen.main.brightness = 1 }

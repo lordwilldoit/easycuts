@@ -48,6 +48,21 @@ input[type=range]{width:100%;accent-color:var(--pink)}
 .react .e{font-size:48px}
 .react .n{font-size:11px;font-weight:700;background:rgba(0,0,0,.35);border-radius:10px;padding:2px 6px}
 .hidden{display:none!important}
+#game{background:rgba(0,0,0,.75);pointer-events:none}
+#game .e{font-size:90px}
+#game .t{font-size:48px;font-weight:900;text-shadow:0 0 20px var(--pink)}
+#game .s{font-size:18px;color:rgba(255,255,255,.85);margin-top:6px}
+#game.held{background:rgba(220,30,30,.8);animation:pulse .6s infinite alternate}
+#game.spot{background:#fff;color:#000}
+#game.spot .t{text-shadow:none;color:#000}
+@keyframes pulse{from{background:rgba(220,30,30,.55)}to{background:rgba(220,30,30,.9)}}
+#guess{position:fixed;inset:0;z-index:25;display:none;flex-direction:column;justify-content:center;gap:12px;padding:24px;background:rgba(0,0,0,.88)}
+#guess h2{text-align:center;margin:0;font-size:28px}
+#guess .c{padding:16px;border-radius:14px;background:rgba(255,255,255,.12);font-size:17px;font-weight:700}
+#guess .c.on{background:linear-gradient(90deg,var(--violet),var(--pink))}
+#bars{display:flex;align-items:flex-end;gap:4px;height:70px;margin-top:10px}
+#bars div{flex:1;border-radius:4px;background:linear-gradient(var(--pink),var(--violet));height:4px}
+#potatoBar{position:fixed;left:50%;bottom:40px;transform:translateX(-50%);z-index:21;background:rgba(0,0,0,.6);padding:12px 18px;border-radius:999px;font-weight:700;display:none;pointer-events:none}
 </style></head>
 <body>
 <main>
@@ -70,7 +85,8 @@ input[type=range]{width:100%;accent-color:var(--pink)}
     </div>
     <div class="card">
       <div id="yt"><div id="ytp"></div></div>
-      <div class="pulse" id="pulse">🔊</div>
+      <div id="pulse" class="hidden"></div>
+      <div id="bars"></div>
       <div id="song">Waiting for the host…</div>
       <div class="muted" id="status"></div>
       <div class="bar"><div id="prog"></div></div>
@@ -98,6 +114,9 @@ input[type=range]{width:100%;accent-color:var(--pink)}
 <div class="overlay" id="banner"><div class="t"></div><div class="muted f"></div></div>
 <div class="overlay" id="count"><div class="t"></div></div>
 <div id="reacts"></div>
+<div class="overlay" id="game"><div class="e"></div><div class="t"></div><div class="s"></div></div>
+<div id="potatoBar"></div>
+<div id="guess"><h2>🎵 Guess the song</h2><div class="muted" id="guessLeft" style="text-align:center"></div><div id="guessChoices" style="display:flex;flex-direction:column;gap:10px"></div><div class="muted" id="guessNote" style="text-align:center"></div></div>
 
 <script>
 "use strict";
@@ -119,6 +138,10 @@ let lightOn = false, lightLocalOff = false, theme = 0;
 let yt = null, ytReady = false, ytPrimed = false, ytApiLoaded = false, ytStartTimer = null, ytDrift = null, ytLead = 0.2, ytLastSeek = false;
 let countdownAt = null, wakeLock = null, level = 0, avg = 0, flash = 0;
 let myName = "";
+let transitions = false, fadeEv = null;
+let frozen = false, potato = null, potatoBoom = false, spot = null, spotTimer = null, boomTimer = null;
+let guessR = null, guessChoice = null, guessRes = null, guessResTimer = null;
+const fxCache = {}, shoutBufs = {};
 
 function now() { return performance.now() / 1000; }
 function hostNow() { return now() + offset; }
@@ -143,6 +166,7 @@ $("#joinBtn").onclick = async () => {
   $("#joinView").classList.add("hidden");
   $("#partyView").classList.remove("hidden");
   buildEmojiBar();
+  for (let i = 0; i < 16; i++) $("#bars").appendChild(document.createElement("div"));
   connect();
   requestAnimationFrame(frame);
 };
@@ -247,6 +271,7 @@ function handle(m) {
       else clearTrack();
       setLight(!!m.lightShow);
       if (m.countdownAt) countdownAt = m.countdownAt;
+      transitions = !!m.transitions; fadeEv = m.fade || null;
       applyGain();
       break;
     case "track": state = { playing: false, at: 0, pos: 0 }; loadTrack(m); break;
@@ -260,6 +285,24 @@ function handle(m) {
     case "banner": showBanner(m.text, m.from); break;
     case "react": showReaction(m.emoji, m.from); break;
     case "countdown": countdownAt = m.at; break;
+    case "transitions": transitions = !!m.on; break;
+    case "fade": fadeEv = m.length > 0 ? m : null; break;
+    case "sfx": playFx(m.kind, m.at); break;
+    case "shoutLoad": loadShout(m.id); break;
+    case "shout": playShout(m.id, m.at); break;
+    case "freeze": frozen = !!m.on; break;
+    case "potato":
+      potato = m.holder || null; potatoBoom = !!m.boom;
+      clearTimeout(boomTimer);
+      if (potatoBoom) boomTimer = setTimeout(() => { potato = null; potatoBoom = false; }, 5000);
+      break;
+    case "spotlight":
+      spot = m.name; clearTimeout(spotTimer); spotTimer = setTimeout(() => spot = null, 5000); break;
+    case "guess":
+      guessR = m; guessChoice = null; guessRes = null; buildGuess(); break;
+    case "guessResult":
+      guessR = null; guessRes = m; $("#guess").style.display = "none";
+      clearTimeout(guessResTimer); guessResTimer = setTimeout(() => guessRes = null, 5000); break;
   }
   updateStatus();
 }
@@ -275,7 +318,7 @@ function clearTrack() {
   track = null; buffer = null; stopAll(); ytStop();
   try { player.removeAttribute("src"); player.load(); } catch (e) {}
   $("#song").textContent = "Waiting for the host…";
-  $("#yt").style.display = "none"; $("#pulse").style.display = "";
+  $("#yt").style.display = "none";
 }
 
 function loadTrack(t) {
@@ -427,6 +470,121 @@ function ytPlay() {
   }, 2000);
 }
 
+// ---------- Fades (same math as the app) ----------
+function musicFade() {
+  let g = 1;
+  if (transitions && state.playing && track && track.duration > 10) {
+    const p = timelinePos();
+    g *= Math.min(1, Math.max(0, (track.duration - p) / 4));
+    if (p < 1.5) g *= Math.max(0.05, p / 1.5);
+  }
+  if (fadeEv && haveClock) {
+    const x = Math.min(1, Math.max(0, (hostNow() - fadeEv.start) / fadeEv.length));
+    g *= fadeEv.out ? 1 - x : x;
+  }
+  return g;
+}
+
+// ---------- Soundboard: same synth recipe as the app ----------
+function makeRng() { let st = 12345; return () => { st = (Math.imul(st, 1664525) + 1013904223) >>> 0; return (st >>> 8) / 16777216 * 2 - 1; }; }
+function renderFx(kind, sr) {
+  const rng = makeRng(), frac = x => x - Math.floor(x);
+  let out;
+  if (kind === 0) {                       // air horn
+    const n = Math.floor(sr * 1.35); out = new Float32Array(n);
+    const blasts = [[0, 0.17], [0.24, 0.41], [0.48, 1.35]];
+    for (let i = 0; i < n; i++) {
+      const t = i / sr, b = blasts.find(b => t >= b[0] && t < b[1]); if (!b) continue;
+      const local = t - b[0], len = b[1] - b[0];
+      const env = Math.min(local / 0.015, 1) * Math.min((len - local) / 0.04, 1);
+      const vib = 1 + 0.006 * Math.sin(2 * Math.PI * 6 * t);
+      let v = 0; for (const f of [466, 470, 587, 698]) v += 2 * frac(t * f * vib) - 1;
+      out[i] = Math.max(-0.9, Math.min(0.9, v * 0.32)) * env;
+    }
+  } else if (kind === 1) {                // drum roll
+    const n = Math.floor(sr * 2.4); out = new Float32Array(n);
+    for (let hitT = 0; hitT < 1.6; hitT += 0.04) {
+      const start = Math.floor(hitT * sr), amp = 0.25 + 0.55 * (hitT / 1.6);
+      for (let j = 0; j < Math.floor(sr * 0.03) && start + j < n; j++) out[start + j] += rng() * amp * Math.exp(-j / (sr * 0.008));
+    }
+    const crash = Math.floor(1.65 * sr);
+    for (let j = 0; j < n - crash; j++) out[crash + j] += rng() * 0.8 * Math.exp(-j / (sr * 0.25));
+    for (let i = 0; i < n; i++) out[i] = Math.max(-0.95, Math.min(0.95, out[i]));
+  } else if (kind === 2) {                // applause
+    const n = Math.floor(sr * 2.6); out = new Float32Array(n);
+    for (let c = 0; c < 170; c++) {
+      const start = Math.floor((rng() * 0.5 + 0.5) * (n - Math.floor(sr * 0.05))), amp = 0.18 + 0.12 * rng();
+      let prev = 0;
+      for (let j = 0; j < Math.floor(sr * 0.02) && start + j < n; j++) { const w = rng(), hp = w - prev; prev = w; out[start + j] += hp * amp * Math.exp(-j / (sr * 0.004)); }
+    }
+    for (let i = 0; i < n; i++) { const t = i / n; out[i] = Math.max(-0.95, Math.min(0.95, out[i] * Math.min(t / 0.1, 1) * Math.min((1 - t) / 0.3, 1))); }
+  } else {                                // record scratch
+    const n = Math.floor(sr * 0.7); out = new Float32Array(n); let phase = 0;
+    for (let i = 0; i < n; i++) {
+      const t = i / sr, sweep = t < 0.3 ? 220 + 2600 * (t / 0.3) : 2820 - 2500 * ((t - 0.3) / 0.4);
+      phase += sweep / sr;
+      const env = Math.min(t / 0.02, 1) * Math.min((0.7 - t) / 0.1, 1);
+      out[i] = (0.45 * Math.sin(2 * Math.PI * phase) + 0.35 * rng() * Math.abs(Math.sin(2 * Math.PI * phase * 0.5))) * env;
+    }
+  }
+  return out;
+}
+function fxBuffer(kind) {
+  if (fxCache[kind]) return fxCache[kind];
+  const data = renderFx(kind, ctx.sampleRate), b = ctx.createBuffer(1, data.length, ctx.sampleRate);
+  b.getChannelData(0).set(data); fxCache[kind] = b; return b;
+}
+function playBufferAt(buf, hostAt) {
+  if (!ctx || !haveClock) return;
+  if (ctx.state !== "running" && ctx.resume) ctx.resume();
+  const s = ctx.createBufferSource(); s.buffer = buf; s.connect(ctx.destination);
+  s.start(Math.max(ctx.currentTime + 0.01, ctxTimeFor(hostAt - offset)));
+}
+function playFx(kind, at) { if (ctx && kind >= 0 && kind <= 3) playBufferAt(fxBuffer(kind), at); }
+function loadShout(id) {
+  fetch("/shout?id=" + encodeURIComponent(id)).then(r => r.arrayBuffer())
+    .then(ab => new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)))
+    .then(b => { shoutBufs[id] = b; }).catch(() => {});
+}
+function playShout(id, at) { if (shoutBufs[id]) playBufferAt(shoutBufs[id], at); }
+
+// ---------- Games ----------
+function buildGuess() {
+  const box = $("#guessChoices"); box.innerHTML = "";
+  guessR.choices.forEach(c => {
+    const b = document.createElement("button"); b.className = "c"; b.textContent = c;
+    b.onclick = () => {
+      if (guessChoice) return;
+      guessChoice = c; b.classList.add("on");
+      $("#guessNote").textContent = "Locked in. Waiting for the others…";
+      fetch("/answer?id=" + CLIENT_ID + "&round=" + guessR.round + "&choice=" + encodeURIComponent(c), { cache: "no-store" }).catch(() => {});
+    };
+    box.appendChild(b);
+  });
+  $("#guessNote").textContent = "";
+  $("#guess").style.display = "flex";
+}
+
+function renderGame() {
+  const g = $("#game"), pb = $("#potatoBar");
+  g.className = "overlay"; pb.style.display = "none";
+  let show = null;
+  if (guessRes) show = [guessRes.winner ? "🏆" : "🤷", guessRes.winner ? guessRes.winner + " got it!" : "Nobody got it", "It was “" + guessRes.answer + "”"];
+  else if (spot) { if (spot === myName) { show = ["🔦", "YOU!", ""]; g.classList.add("spot"); } else show = ["🔦", spot, "is in the spotlight"]; }
+  else if (potato && potatoBoom) show = ["💥", potato === myName ? "BOOM! You're out" : "BOOM!", potato === myName ? "" : potato + " is out"];
+  else if (potato && potato === myName) { show = ["💣", "You have the bomb!", "Pass it on…"]; g.classList.add("held"); }
+  else if (frozen) show = ["🧊", "FREEZE!", "Don't move…"];
+  if (potato && !potatoBoom && potato !== myName) { pb.textContent = "💣 " + potato + " has the bomb"; pb.style.display = "block"; }
+  if (show) {
+    g.querySelector(".e").textContent = show[0]; g.querySelector(".t").textContent = show[1]; g.querySelector(".s").textContent = show[2];
+    g.style.display = "flex";
+  } else g.style.display = "none";
+  if (guessR) {
+    const left = Math.max(0, guessR.ends - hostNow());
+    $("#guessLeft").textContent = hostNow() < guessR.at ? "Get ready…" : Math.ceil(left) + "s left";
+  }
+}
+
 // ---------- UI ----------
 function updateStatus() {
   let s = "";
@@ -505,6 +663,16 @@ function frame() {
   if (level > 0.55 && level > avg * 1.12) flash = 1;
   avg = avg * 0.92 + level * 0.08;
   flash = Math.max(0, flash - 0.12);
+
+  // Fades (Android/desktop browsers; iPhone browsers ignore page volume)
+  try { const want = Math.min(1, vol * master * musicFade()); if (Math.abs(player.volume - want) > 0.02) player.volume = want; } catch (e) {}
+  // Visualizer bars (beat-driven)
+  const bars = $("#bars").children;
+  for (let i = 0; i < bars.length; i++) {
+    const v = state.playing ? Math.max(0, Math.min(1, level * (1 - i * 0.035) + 0.15 * Math.sin(timelinePos() * 3 + i * 0.9))) : 0;
+    bars[i].style.height = Math.max(4, v * 70) + "px";
+  }
+  renderGame();
 
   // Progress
   const pos = timelinePos(), dur = (track && track.duration) || 0;
