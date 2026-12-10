@@ -39,6 +39,24 @@ enum Wire: Codable {
     case youtube(id: String, videoID: String, title: String)
     /// Guest asks the host to queue a YouTube video.
     case requestYouTube(videoID: String, title: String, from: String)
+    // Soundboard, shout-outs, fades
+    case sfx(kind: Int, at: Double)
+    case shoutFile(id: String)
+    case shoutReady(id: String)
+    case shout(id: String, at: Double, length: Double)
+    case transitions(on: Bool)
+    /// Fade the music in or out over `length` seconds from host time `start`; length 0 clears it.
+    case fade(start: Double, length: Double, out: Bool)
+    // Games
+    case freeze(on: Bool)
+    case potato(holder: String, boom: Bool)
+    case spotlight(name: String)
+    case guess(round: Int, choices: [String], at: Double, ends: Double)
+    case answer(round: Int, choice: String, from: String)
+    case guessResult(round: Int, answer: String, winner: String, scores: [String: Int])
+    // Mic auto-sync
+    case calibrate(start: Double, order: [String])
+    case calibrated(ms: Int, from: String)
 
     func encoded() -> Data? { try? JSONEncoder().encode(self) }
     static func decode(_ data: Data) -> Wire? { try? JSONDecoder().decode(Wire.self, from: data) }
@@ -108,6 +126,12 @@ final class SyncPlayer {
     /// Node volume and pan only apply at a mixer, so the player feeds a small mixer before the EQ.
     private let mix = AVAudioMixerNode()
     private let eq = AVAudioUnitEQ(numberOfBands: 3)
+    /// Separate player for sound effects and shout-outs, mixed on top of the music.
+    private let fxNode = AVAudioPlayerNode()
+    static let fxFormat = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2)!
+    private var bands = [Double](repeating: 0, count: 16)
+    /// Fade (0...1) times duck (0...1) on the music only.
+    var musicGain: Float = 1 { didSet { if abs(mix.outputVolume - musicGain) > 0.001 { mix.outputVolume = musicGain } } }
     private var file: AVAudioFile?
     private var generation = 0
     private var startPos: Double = 0
@@ -130,6 +154,7 @@ final class SyncPlayer {
         engine.attach(node)
         engine.attach(mix)
         engine.attach(eq)
+        engine.attach(fxNode)
         let low = eq.bands[0]
         low.filterType = .lowShelf; low.frequency = 120; low.bypass = false
         let mid = eq.bands[1]
@@ -140,6 +165,7 @@ final class SyncPlayer {
         engine.connect(node, to: mix, format: nil)
         engine.connect(mix, to: eq, format: nil)
         engine.connect(eq, to: engine.mainMixerNode, format: nil)
+        engine.connect(fxNode, to: engine.mainMixerNode, format: Self.fxFormat)
         engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             self?.measure(buffer)
         }
@@ -175,7 +201,24 @@ final class SyncPlayer {
         for i in 0..<n { sum += ch[i] * ch[i] }
         let rms = (sum / Float(n)).squareRoot()
         let db = 20 * log10(max(rms, 0.000_01))
-        levelLock.lock(); levelDB = db; levelLock.unlock()
+        // 16 log-spaced bands (60 Hz – 12 kHz) with the Goertzel algorithm, for the visualizer.
+        let sr = Float(buffer.format.sampleRate)
+        let count = min(n, 1024)
+        var out = [Double](repeating: 0, count: 16)
+        for b in 0..<16 {
+            let f = 60 * pow(200, Float(b) / 15)
+            let k = 2 * cos(2 * Float.pi * f / sr)
+            var s1: Float = 0, s2: Float = 0
+            for i in 0..<count {
+                let s0 = ch[i] + k * s1 - s2
+                s2 = s1; s1 = s0
+            }
+            let power = max(s1 * s1 + s2 * s2 - k * s1 * s2, 0)
+            let mag = power.squareRoot() / Float(count)
+            let bdb = 20 * log10(max(mag, 0.000_01))
+            out[b] = Double(min(max((bdb + 60) / 50, 0), 1))
+        }
+        levelLock.lock(); levelDB = db; bands = out; levelLock.unlock()
     }
 
     /// 0...1 loudness right now, for the light show.
@@ -183,6 +226,44 @@ final class SyncPlayer {
         guard isPlaying else { return 0 }
         levelLock.lock(); let db = levelDB; levelLock.unlock()
         return Double(min(max((db + 50) / 50, 0), 1))
+    }
+
+    /// 16 bars, 0...1, for the visualizer.
+    func spectrum() -> [Double] {
+        guard isPlaying else { return [Double](repeating: 0, count: 16) }
+        levelLock.lock(); defer { levelLock.unlock() }
+        return bands
+    }
+
+    func ensureRunning() { if !engine.isRunning { try? engine.start() } }
+
+    /// Play a sound effect or shout-out so it comes out at local clock time `localTime`.
+    func playFX(_ buffer: AVAudioPCMBuffer, atLocal localTime: Double) {
+        ensureRunning()
+        let start = max(localTime - AVAudioSession.sharedInstance().outputLatency, clockNow() + 0.03)
+        fxNode.scheduleBuffer(buffer, at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: start)), options: [], completionHandler: nil)
+        if !fxNode.isPlaying { fxNode.play() }
+    }
+
+    func stopFX() { fxNode.stop() }
+
+    /// Read any audio file into a buffer in the effects format (for shout-outs).
+    static func loadFXBuffer(_ url: URL) -> AVAudioPCMBuffer? {
+        guard let file = try? AVAudioFile(forReading: url),
+              let src = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: src)) != nil,
+              let conv = AVAudioConverter(from: file.processingFormat, to: fxFormat) else { return nil }
+        let ratio = fxFormat.sampleRate / file.processingFormat.sampleRate
+        guard let dst = AVAudioPCMBuffer(pcmFormat: fxFormat, frameCapacity: AVAudioFrameCount(Double(src.frameLength) * ratio) + 1024) else { return nil }
+        var fed = false
+        var err: NSError?
+        conv.convert(to: dst, error: &err) { _, status in
+            if fed { status.pointee = .endOfStream; return nil }
+            fed = true
+            status.pointee = .haveData
+            return src
+        }
+        return err == nil ? dst : nil
     }
 
     static func configureSession() {

@@ -14,6 +14,8 @@ final class WebServer {
     var snapshot: (() -> [String: Any])?
     var onReaction: ((String, String) -> Void)?
     var onGuestsChanged: (([String]) -> Void)?
+    var onAnswer: ((Int, String, String) -> Void)?
+    private var shouts: [String: URL] = [:]
 
     private let queue = DispatchQueue(label: "syncspeaker.web")
     private var http: NWListener?
@@ -49,6 +51,10 @@ final class WebServer {
             self.notifyGuestsIfChanged()
         }
         setSong(nil)
+    }
+
+    func setShout(_ s: (id: String, url: URL)) {
+        songLock.lock(); shouts[s.id] = s.url; if shouts.count > 10 { shouts.removeValue(forKey: shouts.keys.first!) }; songLock.unlock()
     }
 
     func setSong(_ s: (id: String, url: URL, mime: String)?) {
@@ -134,6 +140,21 @@ final class WebServer {
             sendJSON(c, ["ok": true])
             guard !emoji.isEmpty else { return }
             DispatchQueue.main.async { [weak self] in self?.onReaction?(emoji, name) }
+
+        case "/answer":
+            let name = guests[q("id") ?? ""]?.name ?? "Guest"
+            let round = Int(q("round") ?? "") ?? -1
+            let choice = q("choice") ?? ""
+            sendJSON(c, ["ok": true])
+            DispatchQueue.main.async { [weak self] in self?.onAnswer?(round, choice, name) }
+
+        case "/shout":
+            songLock.lock(); let u = shouts[q("id") ?? ""]; songLock.unlock()
+            if let u, let data = try? Data(contentsOf: u) {
+                send(c, type: "audio/mp4", body: data, extra: "Accept-Ranges: bytes\r\n")
+            } else {
+                send(c, status: "404 Not Found", type: "text/plain", body: Data("Not found".utf8))
+            }
 
         case "/song":
             songLock.lock(); let s = song; songLock.unlock()

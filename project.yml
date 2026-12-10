@@ -23,6 +23,7 @@ targets:
         UIBackgroundModes: [audio]
         NSLocalNetworkUsageDescription: SyncSpeaker connects to nearby iPhones so they can play music together.
         NSBluetoothAlwaysUsageDescription: SyncSpeaker uses Bluetooth to find nearby iPhones.
+        NSMicrophoneUsageDescription: SyncSpeaker uses the microphone to record shout-outs and to auto-sync phones by listening for a click.
         NSBonjourServices: [_syncspkr._tcp, _syncspkr._udp]
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

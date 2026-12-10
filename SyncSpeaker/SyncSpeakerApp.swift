@@ -8,6 +8,15 @@ struct SyncSpeakerApp: App {
         WindowGroup {
             RootView()
                 .environmentObject(party)
+                .onReceive(IntentRouter.shared.$pending) { action in
+                    guard let action else { return }
+                    IntentRouter.shared.pending = nil
+                    switch action {
+                    case .host: if party.role != .host { party.startHosting() }
+                    case .join: if party.role != .guest { party.startJoining() }
+                    case .lightShow: if party.role == .host { party.setLightShow(true) }
+                    }
+                }
                 .preferredColorScheme(.dark)
                 .tint(Theme.pink)
         }

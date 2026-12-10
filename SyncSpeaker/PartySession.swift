@@ -2,6 +2,7 @@ import Foundation
 import MultipeerConnectivity
 import UIKit
 import MediaPlayer
+import AVFoundation
 
 enum Role { case none, host, guest }
 
@@ -88,6 +89,48 @@ final class PartySession: NSObject, ObservableObject {
     let web = WebServer()
     @Published private(set) var webGuests: [String] = []
     @Published private(set) var webURL: String?
+
+    // MARK: Fades, sound effects, shout-outs
+    @Published var transitionsOn = false
+    var fadeEvent: (start: Double, length: Double, out: Bool)?
+    var duckUntil: Double = 0
+    var fxTimer: Timer?
+    var lastAppliedFade: Double = 1
+    @Published var recordingShout = false
+    @Published var shoutSecondsLeft = 0
+    var shoutRecorder: AVAudioRecorder?
+    var shoutBuffers: [String: AVAudioPCMBuffer] = [:]
+    var shoutAcks = Set<MCPeerID>()
+    var pendingShout: (id: String, length: Double, deadline: Double)?
+
+    // MARK: Games
+    @Published var freezeGameOn = false
+    @Published var frozen = false
+    var nextFreezeAt: Double?
+    var unfreezeAt: Double?
+    @Published var potatoOn = false
+    @Published var potatoHolder: String?
+    @Published var potatoBoom = false
+    var nextPassAt: Double = 0
+    var boomAt: Double = 0
+    @Published var spotlightName: String?
+    @Published var guessRound: GuessRound?
+    @Published var guessResult: GuessResult?
+    @Published var scores: [String: Int] = [:]
+    var guessCounter = 0
+    var guessAnswerName = ""
+    var guessWinner: String?
+    var guessPauseAt: Double?
+    var guessResultAt: Double?
+
+    // MARK: Auto-sync, party timer, history
+    @Published var calibrating = false
+    @Published var calibrationResults: [String: Int] = [:]
+    @Published var calibrationMessage: String?
+    var mic: MicRecorder?
+    @Published var partyEndsAt: Double?
+    var timerFadeSent = false
+    @Published var history: [HistoryItem] = []
     var isYouTube: Bool { track?.youtubeID != nil }
     /// Positive = this phone plays a little earlier.
     @Published var nudgeMs: Double = 0
@@ -101,34 +144,34 @@ final class PartySession: NSObject, ObservableObject {
     @Published var strobe = false { didSet { if !strobe { torch.off() } } }
     @Published private(set) var reactions: [Reaction] = []
 
-    private var myPeer = MCPeerID(displayName: "iPhone")
-    private var session: MCSession?
-    private var advertiser: MCNearbyServiceAdvertiser?
-    private var browser: MCNearbyServiceBrowser?
-    private let audio = SyncPlayer()
-    private let clock = ClockEstimator()
-    private var pingTimer: Timer?
-    private var uiTimer: Timer?
-    private var receivingProgress: Progress?
-    private var pingTicks = 0
-    private let torch = Torch()
-    private var autoPlayDeadline: Double?
-    private var lastHeal: Double = 0
-    private var skipVoters = Set<MCPeerID>()
-    private var pendingRequests: [String: (name: String, from: String)] = [:]
-    private var remoteTargets: [Any] = []
-    private let haptic = UIImpactFeedbackGenerator(style: .heavy)
+    var myPeer = MCPeerID(displayName: "iPhone")
+    var session: MCSession?
+    var advertiser: MCNearbyServiceAdvertiser?
+    var browser: MCNearbyServiceBrowser?
+    let audio = SyncPlayer()
+    let clock = ClockEstimator()
+    var pingTimer: Timer?
+    var uiTimer: Timer?
+    var receivingProgress: Progress?
+    var pingTicks = 0
+    let torch = Torch()
+    var autoPlayDeadline: Double?
+    var lastHeal: Double = 0
+    var skipVoters = Set<MCPeerID>()
+    var pendingRequests: [String: (name: String, from: String)] = [:]
+    var remoteTargets: [Any] = []
+    let haptic = UIImpactFeedbackGenerator(style: .heavy)
     var torchAvailable: Bool { torch.available }
 
     // The shared timeline, in host-clock seconds.
-    private var anchorHost: Double = 0
-    private var anchorPos: Double = 0
-    private var pausedPos: Double = 0
-    private var pendingPlay: (id: String, at: Double, position: Double)?
+    var anchorHost: Double = 0
+    var anchorPos: Double = 0
+    var pausedPos: Double = 0
+    var pendingPlay: (id: String, at: Double, position: Double)?
 
-    private var offset: Double { role == .host ? 0 : (clock.estimate?.offset ?? 0) }
-    private var hostNow: Double { clockNow() + offset }
-    private var hostLead: Double { peers.isEmpty ? 0.15 : 1.0 }
+    var offset: Double { role == .host ? 0 : (clock.estimate?.offset ?? 0) }
+    var hostNow: Double { clockNow() + offset }
+    var hostLead: Double { peers.isEmpty ? 0.15 : 1.0 }
 
     static var tracksDir: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -157,6 +200,7 @@ final class PartySession: NSObject, ObservableObject {
         youtube.onError = { [weak self] msg in self?.errorMessage = msg }
         web.snapshot = { [weak self] in self?.webSnapshot() ?? [:] }
         web.onGuestsChanged = { [weak self] names in self?.webGuests = names }
+        web.onAnswer = { [weak self] round, choice, name in self?.recordAnswer(round: round, choice: choice, from: name) }
         web.onReaction = { [weak self] emoji, from in
             guard let self, self.role == .host else { return }
             self.addReaction(emoji, from: from)
@@ -170,7 +214,7 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Starting and leaving
 
-    private func makePeerID() -> MCPeerID {
+    func makePeerID() -> MCPeerID {
         var n = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         if n.isEmpty { n = "iPhone" }
         while n.utf8.count > 63 { n.removeLast() }
@@ -178,7 +222,7 @@ final class PartySession: NSObject, ObservableObject {
         return myPeer
     }
 
-    private func newSession() -> MCSession {
+    func newSession() -> MCSession {
         let s = MCSession(peer: makePeerID(), securityIdentity: nil, encryptionPreference: .none)
         s.delegate = self
         session = s
@@ -197,6 +241,7 @@ final class PartySession: NSObject, ObservableObject {
         startWeb()
         setupRemoteControls()
         startUITimer()
+        startFXTimer()
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
@@ -210,6 +255,7 @@ final class PartySession: NSObject, ObservableObject {
         browser = b
         role = .guest
         startUITimer()
+        startFXTimer()
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
@@ -254,6 +300,7 @@ final class PartySession: NSObject, ObservableObject {
         pendingRequests = [:]
         requestStatus = nil
         teardownRemoteControls()
+        clearExtras()
         web.stop()
         webGuests = []
         webURL = nil
@@ -263,7 +310,7 @@ final class PartySession: NSObject, ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
     }
 
-    private func resetTrackState() {
+    func resetTrackState() {
         trackReady = false
         receiveProgress = nil; receivingProgress = nil
         isPlaying = false
@@ -309,7 +356,7 @@ final class PartySession: NSObject, ObservableObject {
 
     func shuffleQueue() { queue.shuffle() }
 
-    private func advance(autoplay: Bool) {
+    func advance(autoplay: Bool) {
         while !queue.isEmpty {
             let next = queue.removeFirst()
             var ok = false
@@ -331,7 +378,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func checkAutoPlay() {
+    func checkAutoPlay() {
         guard role == .host, let deadline = autoPlayDeadline, let t = track else { return }
         let allReady = trackReady && peers.allSatisfy { $0.readyTrackID == t.id }
         if allReady || clockNow() > deadline {
@@ -341,7 +388,7 @@ final class PartySession: NSObject, ObservableObject {
     }
 
     @discardableResult
-    private func loadTrack(from url: URL, name: String) -> Bool {
+    func loadTrack(from url: URL, name: String) -> Bool {
         autoPlayDeadline = nil
         let id = UUID().uuidString
         let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension.lowercased()
@@ -367,6 +414,7 @@ final class PartySession: NSObject, ObservableObject {
         trackReady = true
         duration = audio.duration
         web.setSong((id, dest, mimeType(forExtension: ext)))
+        addToHistory(name: name, fileURL: dest, youtubeID: nil)
         if let t = track { web.forward(webTrack(t)) }
         for i in peers.indices { peers[i].readyTrackID = nil }
         for p in peers.map(\.peer) { sendTrack(to: p) }
@@ -390,7 +438,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func queueYouTube(_ vid: String, title: String, by: String?) {
+    func queueYouTube(_ vid: String, title: String, by: String?) {
         guard role == .host else { return }
         if track == nil {
             loadYouTube(vid, title: title)
@@ -401,7 +449,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func loadYouTube(_ vid: String, title: String) {
+    func loadYouTube(_ vid: String, title: String) {
         autoPlayDeadline = nil
         audio.unload()
         try? FileManager.default.removeItem(at: Self.tracksDir)
@@ -410,6 +458,7 @@ final class PartySession: NSObject, ObservableObject {
         track = TrackInfo(id: id, name: title, fileName: "", youtubeID: vid)
         youtube.load(vid)
         web.setSong(nil)
+        addToHistory(name: title, fileURL: nil, youtubeID: vid)
         for i in peers.indices { peers[i].readyTrackID = nil; peers[i].sendProgress = nil }
         broadcast(.youtube(id: id, videoID: vid, title: title))
         skipVoters = []
@@ -435,7 +484,7 @@ final class PartySession: NSObject, ObservableObject {
     }
 
     /// The YouTube player on this phone finished loading the video.
-    private func youTubeReady() {
+    func youTubeReady() {
         guard let t = track, t.youtubeID != nil else { return }
         trackReady = true
         duration = youtube.duration
@@ -463,7 +512,7 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Browser guests
 
-    private func startWeb() {
+    func startWeb() {
         do {
             try web.start()
             refreshWebURL()
@@ -478,19 +527,19 @@ final class PartySession: NSObject, ObservableObject {
         webURL = "http://\(ip):\(WebServer.httpPort)"
     }
 
-    private func webTrack(_ t: TrackInfo) -> [String: Any] {
+    func webTrack(_ t: TrackInfo) -> [String: Any] {
         ["t": "track", "id": t.id, "name": t.name,
          "kind": t.youtubeID == nil ? "file" : "youtube",
          "videoID": t.youtubeID ?? "", "duration": duration]
     }
 
-    private static func gains(_ p: SoundPreset) -> [Double] {
+    static func gains(_ p: SoundPreset) -> [Double] {
         let g = p.gains
         return [Double(g.low), Double(g.mid), Double(g.high), Double(g.global)]
     }
 
     /// Everything a browser needs when it first connects.
-    private func webSnapshot() -> [String: Any] {
+    func webSnapshot() -> [String: Any] {
         var d: [String: Any] = [
             "t": "state",
             "playing": isPlaying,
@@ -499,14 +548,16 @@ final class PartySession: NSObject, ObservableObject {
             "lightShow": lightShowOn,
             "theme": lightTheme,
             "master": masterVolume,
-            "gains": Self.gains(soundPreset)
+            "gains": Self.gains(soundPreset),
+            "transitions": transitionsOn
         ]
+        if let f = fadeEvent { d["fade"] = ["start": f.start, "length": f.length, "out": f.out] }
         if let t = track { d["track"] = webTrack(t) }
         if let c = countdownAt, c > hostNow { d["countdownAt"] = c }
         return d
     }
 
-    private func webEvent(for msg: Wire) -> [String: Any]? {
+    func webEvent(for msg: Wire) -> [String: Any]? {
         switch msg {
         case .play(_, let at, let pos): return ["t": "play", "at": at, "pos": pos]
         case .pause(_, let pos): return ["t": "pause", "pos": pos]
@@ -520,13 +571,22 @@ final class PartySession: NSObject, ObservableObject {
         case .countdown(let at): return ["t": "countdown", "at": at]
         case .masterVolume(let v): return ["t": "master", "v": v]
         case .sound(let raw): return ["t": "sound", "gains": Self.gains(SoundPreset(rawValue: raw) ?? .flat)]
+        case .sfx(let kind, let at): return ["t": "sfx", "kind": kind, "at": at]
+        case .shout(let id, let at, let length): return ["t": "shout", "id": id, "at": at, "length": length]
+        case .transitions(let on): return ["t": "transitions", "on": on]
+        case .fade(let start, let length, let out): return ["t": "fade", "start": start, "length": length, "out": out]
+        case .freeze(let on): return ["t": "freeze", "on": on]
+        case .potato(let holder, let boom): return ["t": "potato", "holder": holder, "boom": boom]
+        case .spotlight(let name): return ["t": "spotlight", "name": name]
+        case .guess(let round, let choices, let at, let ends): return ["t": "guess", "round": round, "choices": choices, "at": at, "ends": ends]
+        case .guessResult(_, let answer, let winner, let scores): return ["t": "guessResult", "answer": answer, "winner": winner, "scores": scores]
         default: return nil
         }
     }
 
     // MARK: - Everyone-volume
 
-    private func applyVolume() {
+    func applyVolume() {
         audio.volume = Float(volume * masterVolume)
         youtube.volume = volume * masterVolume
     }
@@ -547,7 +607,7 @@ final class PartySession: NSObject, ObservableObject {
         send(.voteSkip(id: t.id), to: [host])
     }
 
-    private func broadcastVotes() {
+    func broadcastVotes() {
         guard role == .host else { return }
         skipNeeded = (peers.count + 1) / 2 + 1
         skipVotes = skipVoters.count
@@ -583,7 +643,7 @@ final class PartySession: NSObject, ObservableObject {
         broadcast(.banner(text: String(t.prefix(60)), from: me))
     }
 
-    private func showBanner(_ text: String, from: String) {
+    func showBanner(_ text: String, from: String) {
         let b = Banner(text: text, from: from)
         banner = b
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
@@ -602,7 +662,7 @@ final class PartySession: NSObject, ObservableObject {
         broadcast(.theme(index: index, wave: wave))
     }
 
-    private func sendSeats() {
+    func sendSeats() {
         guard role == .host else { return }
         let total = peers.count + 1
         seatIndex = 0
@@ -637,7 +697,7 @@ final class PartySession: NSObject, ObservableObject {
         requestStatus = sent > 0 ? "Sending \(sent) song\(sent == 1 ? "" : "s") to the host…" : "Couldn't read that file."
     }
 
-    private func receivedRequest(file: String, at url: URL?) {
+    func receivedRequest(file: String, at url: URL?) {
         guard role == .host else { return }
         let info = pendingRequests.removeValue(forKey: file)
         guard let url else { return }
@@ -650,7 +710,7 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Lock screen and Control Center (host)
 
-    private func setupRemoteControls() {
+    func setupRemoteControls() {
         let c = MPRemoteCommandCenter.shared()
         remoteTargets.append(c.playCommand.addTarget { [weak self] _ in
             DispatchQueue.main.async { if self?.isPlaying == false { self?.play() } }
@@ -671,7 +731,7 @@ final class PartySession: NSObject, ObservableObject {
         updateRemoteAvailability()
     }
 
-    private func teardownRemoteControls() {
+    func teardownRemoteControls() {
         let c = MPRemoteCommandCenter.shared()
         for t in remoteTargets {
             c.playCommand.removeTarget(t)
@@ -683,11 +743,11 @@ final class PartySession: NSObject, ObservableObject {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
-    private func updateRemoteAvailability() {
+    func updateRemoteAvailability() {
         MPRemoteCommandCenter.shared().nextTrackCommand.isEnabled = role == .host && !queue.isEmpty
     }
 
-    private func updateNowPlaying() {
+    func updateNowPlaying() {
         guard role == .host, let t = track else { return }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: t.name,
@@ -775,7 +835,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func addReaction(_ emoji: String, from: String) {
+    func addReaction(_ emoji: String, from: String) {
         let r = Reaction(emoji: emoji, from: from, x: Double.random(in: 0.12...0.88))
         reactions.append(r)
         if reactions.count > 30 { reactions.removeFirst(reactions.count - 30) }
@@ -784,7 +844,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func sendTrack(to peer: MCPeerID) {
+    func sendTrack(to peer: MCPeerID) {
         guard let s = session, let t = track else { return }
         if let vid = t.youtubeID {
             send(.youtube(id: t.id, videoID: vid, title: t.name), to: [peer])
@@ -842,7 +902,7 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Timeline (both roles)
 
-    private func startTimeline(id: String, at: Double, position: Double) {
+    func startTimeline(id: String, at: Double, position: Double) {
         anchorHost = at
         anchorPos = position
         isPlaying = true
@@ -856,7 +916,7 @@ final class PartySession: NSObject, ObservableObject {
     }
 
     /// (Re)start this phone's audio on the shared timeline with the latest clock estimate.
-    private func scheduleLocal() {
+    func scheduleLocal() {
         guard isPlaying, trackReady else { return }
         if isYouTube {
             youtube.play(from: anchorPos + nudgeMs / 1000, atLocal: anchorHost - offset)
@@ -868,7 +928,7 @@ final class PartySession: NSObject, ObservableObject {
     /// Re-lock just this phone (after changing the sync nudge, or if it sounds off).
     func resyncThisPhone() { scheduleLocal() }
 
-    private func applyPause(_ pos: Double) {
+    func applyPause(_ pos: Double) {
         isPlaying = false
         pendingPlay = nil
         pausedPos = pos
@@ -878,14 +938,14 @@ final class PartySession: NSObject, ObservableObject {
         updateNowPlaying()
     }
 
-    private func timelinePosition() -> Double {
+    func timelinePosition() -> Double {
         guard isPlaying else { return pausedPos }
         let now = hostNow
         let pos = now < anchorHost ? anchorPos : anchorPos + (now - anchorHost)
         return min(max(0, pos), duration)
     }
 
-    private func trackEnded() {
+    func trackEnded() {
         isPlaying = false
         pausedPos = 0
         anchorPos = 0
@@ -896,14 +956,14 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Timers
 
-    private func startUITimer() {
+    func startUITimer() {
         uiTimer?.invalidate()
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.uiTick() }
         RunLoop.main.add(t, forMode: .common)
         uiTimer = t
     }
 
-    private func uiTick() {
+    func uiTick() {
         if isPlaying { position = timelinePosition() }
         // Self-heal: if this phone should be playing but its audio stopped, restart it on the timeline.
         if isPlaying, trackReady, !isYouTube, hostNow > anchorHost + 0.5,
@@ -917,7 +977,7 @@ final class PartySession: NSObject, ObservableObject {
         checkAutoPlay()
     }
 
-    private func startPinging() {
+    func startPinging() {
         pingTimer?.invalidate()
         pingTicks = 0
         clock.reset()
@@ -926,7 +986,7 @@ final class PartySession: NSObject, ObservableObject {
         pingTimer = t
     }
 
-    private func pingTick() {
+    func pingTick() {
         guard let host = connectedHost else { return }
         pingTicks += 1
         // A fast burst of 40 pings to lock on, then one per second.
@@ -941,12 +1001,12 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Sending
 
-    private func send(_ msg: Wire, to targets: [MCPeerID], reliable: Bool = true) {
+    func send(_ msg: Wire, to targets: [MCPeerID], reliable: Bool = true) {
         guard let s = session, !targets.isEmpty, let d = msg.encoded() else { return }
         try? s.send(d, toPeers: targets, with: reliable ? .reliable : .unreliable)
     }
 
-    private func broadcast(_ msg: Wire) {
+    func broadcast(_ msg: Wire) {
         if role == .host, let event = webEvent(for: msg) { web.forward(event) }
         guard let s = session else { return }
         send(msg, to: s.connectedPeers)
@@ -954,7 +1014,8 @@ final class PartySession: NSObject, ObservableObject {
 
     // MARK: - Handling messages (main thread)
 
-    private func handle(_ msg: Wire, from peer: MCPeerID) {
+    func handle(_ msg: Wire, from peer: MCPeerID) {
+        if handleExtra(msg, from: peer) { return }
         switch (role, msg) {
         case (.host, .ready(let id)):
             guard let i = peers.firstIndex(where: { $0.peer == peer }) else { return }
@@ -1062,7 +1123,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func finishedReceiving(_ name: String, at url: URL?, error: Error?) {
+    func finishedReceiving(_ name: String, at url: URL?, error: Error?) {
         receivingProgress = nil
         receiveProgress = nil
         guard role == .guest, let t = track, t.fileName == name else { return }
@@ -1086,7 +1147,7 @@ final class PartySession: NSObject, ObservableObject {
         }
     }
 
-    private func hostLost(wasConnected: Bool) {
+    func hostLost(wasConnected: Bool) {
         pingTimer?.invalidate(); pingTimer = nil
         audio.unload()
         youtube.stop()
@@ -1122,6 +1183,8 @@ extension PartySession: MCSessionDelegate {
                     self.sendTrack(to: peerID)
                     if self.lightShowOn { self.send(.lightShow(on: true), to: [peerID]) }
                     self.send(.theme(index: self.lightTheme, wave: self.waveOn), to: [peerID])
+                    if self.transitionsOn { self.send(.transitions(on: true), to: [peerID]) }
+                    if let f = self.fadeEvent { self.send(.fade(start: f.start, length: f.length, out: f.out), to: [peerID]) }
                     if self.soundPreset != .flat { self.send(.sound(preset: self.soundPreset.rawValue), to: [peerID]) }
                     if self.masterVolume < 1 { self.send(.masterVolume(self.masterVolume), to: [peerID]) }
                     self.sendSeats()
@@ -1172,7 +1235,7 @@ extension PartySession: MCSessionDelegate {
     func session(_ session: MCSession, didReceive stream: InputStream, withName streamName: String, fromPeer peerID: MCPeerID) {}
 
     func session(_ session: MCSession, didStartReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, with progress: Progress) {
-        if resourceName.hasPrefix("req-") { return }
+        if resourceName.hasPrefix("req-") || resourceName.hasPrefix("shout-") { return }
         DispatchQueue.main.async { [weak self] in
             self?.receivingProgress = progress
             self?.receiveProgress = 0
@@ -1181,6 +1244,18 @@ extension PartySession: MCSessionDelegate {
 
     func session(_ session: MCSession, didFinishReceivingResourceWithName resourceName: String, fromPeer peerID: MCPeerID, at localURL: URL?, withError error: Error?) {
         // The temp file is deleted when this returns, so move it now.
+        if resourceName.hasPrefix("shout-") {
+            var dest: URL?
+            if error == nil, let localURL {
+                let dir = Self.shoutDir
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let d = dir.appendingPathComponent(resourceName)
+                try? FileManager.default.removeItem(at: d)
+                if (try? FileManager.default.moveItem(at: localURL, to: d)) != nil { dest = d }
+            }
+            DispatchQueue.main.async { [weak self] in self?.receivedShoutFile(resourceName, at: dest) }
+            return
+        }
         if resourceName.hasPrefix("req-") {
             var dest: URL?
             if error == nil, let localURL {
